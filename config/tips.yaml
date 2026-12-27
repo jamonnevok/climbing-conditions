@@ -6,6 +6,38 @@
 # Available facts: see pipeline/tips.py (FACTS doc).
 max_tips: 4
 rules:
+  - id: mistral_drying
+    priority: 88
+    key: mistral_drying
+    when:
+      all:
+        - [wind_regime_present, "==", true]
+        - [mistral_day, "==", true]
+      any:
+        - [rain_prev48_mm, ">=", 2]
+        - [wet_start_mm, ">", "$dry_ok_mm"]
+  - id: mistral_shelter
+    priority: 78
+    key: mistral_shelter
+    when:
+      all:
+        - [wind_regime_present, "==", true]
+        - [mistral_day, "==", true]
+  - id: mistral_cold
+    priority: 76
+    key: mistral_cold
+    when:
+      all:
+        - [wind_regime_present, "==", true]
+        - [mistral_day, "==", true]
+        - [mistral_wind_max_ms, ">=", 8]
+  - id: heat_shade
+    priority: 69
+    key: heat_shade
+    when:
+      all:
+        - [wind_regime_present, "==", true]
+        - [t_max_c, ">", "$temp_hi"]
   - id: poor_best_window
     priority: 100
     key: poor_best_window

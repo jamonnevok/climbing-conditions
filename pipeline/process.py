@@ -8,7 +8,7 @@ from zoneinfo import ZoneInfo
 from providers.base import VARS, HourlySeries
 from . import daily, tips, timeline, wetness
 from .errors import ScoringError
-from .scoring import score_rows
+from .scoring import classify_mistral, score_rows
 from .timeutil import H, floor_hour, iso, parse
 
 SCHEMA_VERSION = 1
@@ -32,13 +32,14 @@ def build_rows(region, fc, obs, scoring_cfg, now, lookback_h, horizon_h):
     elif obs and obs.meta.get("last_complete_hour"):
         end = parse(obs.meta["last_complete_hour"]) + H
     rows = timeline.build(obs, fc, start, end)
-    wetness.simulate(rows, scoring_cfg["wetness"])
+    classify_mistral(rows, region.get("wind_regimes"))
+    wetness.simulate(rows, scoring_cfg["wetness"], wind_regimes=region.get("wind_regimes"))
     for mode in scoring_cfg["modes"]:
-        score_rows(rows, mode, scoring_cfg, region["lat"], region["lon"])
+        score_rows(rows, mode, scoring_cfg, region["lat"], region["lon"], region.get("wind_regimes"))
     return rows
 
 
-def _day_block(rows, idx, ref_idx, mode, mode_cfg, scfg, tz, all_windows, tips_cfg, now):
+def _day_block(rows, idx, ref_idx, mode, mode_cfg, scfg, tz, all_windows, tips_cfg, now, region):
     dcfg = scfg["daily"]
     scores = [rows[i]["score"][mode] for i in idx]
     known = [s for s in scores if s is not None]
@@ -63,6 +64,10 @@ def _day_block(rows, idx, ref_idx, mode, mode_cfg, scfg, tz, all_windows, tips_c
              and not (window and w["start"] == window["start"])]
     better = max(later, key=lambda w: w["score"], default=None)
     has_better = bool(better and better["score"] >= 5 and (day_score is None or better["score"] >= day_score + 1.5))
+    mistral_rows = [r for r in ref_rows if r.get("mistral")]
+    mistral_speeds = [r["gust_ms"] if (region.get("wind_regimes", {}).get("mistral", {}).get("use_gusts") and r.get("gust_ms") is not None)
+                      else r["wind_ms"] for r in mistral_rows
+                      if (r.get("gust_ms") if region.get("wind_regimes", {}).get("mistral", {}).get("use_gusts") else r.get("wind_ms")) is not None]
     facts = {
         "day_score": day_score,
         "t_mean_c": _mean(r["temp_c"] for r in ref_rows),
@@ -79,6 +84,13 @@ def _day_block(rows, idx, ref_idx, mode, mode_cfg, scfg, tz, all_windows, tips_c
         "temp_lo": lo, "temp_hi": hi,
         "dry_ok_mm": scfg["wetness"]["dry_ok_mm"],
     }
+    if region.get("wind_regimes"):
+        facts.update({
+            "wind_regime_present": True,
+            "mistral_day": bool(mistral_rows),
+            "mistral_hours": len(mistral_rows),
+            "mistral_wind_max_ms": max(mistral_speeds, default=None),
+        })
     params = {"hours_to_dry": htd, "dry_at": dry_at}
     if has_better:
         params.update(window_day=better["start"], window_start=better["start"],
@@ -119,7 +131,7 @@ def _process_region(region, fc, obs, cfg, now, extra_meta):
         for (date, idx), w in zip(groups, windows):
             day_idx = [i for i in idx if daily.is_daytime(rows[i]["t"], tz, hours)]
             ref_idx = [i for i in day_idx if rows[i]["t"] >= now_h]
-            b = _day_block(rows, day_idx, ref_idx, mode, mcfg, scfg, tz, windows, tips_cfg, now)
+            b = _day_block(rows, day_idx, ref_idx, mode, mcfg, scfg, tz, windows, tips_cfg, now, region)
             b["date"] = date.isoformat()
             out.append(b)
         days[mode] = out
@@ -129,6 +141,7 @@ def _process_region(region, fc, obs, cfg, now, extra_meta):
               "fill": [r["fill"] for r in rows]}
     for v in VARS:
         hourly[v] = [_r(r[v], 2 if v == "precip_mm" else 1) for r in rows]
+    hourly["mistral"] = [bool(r.get("mistral")) for r in rows]
     hourly["wet_mm"] = [_r(r.get("wet_mm"), 2) for r in rows]
     hourly["score"] = {m: [r["score"][m] for r in rows] for m in scfg["modes"]}
     hourly["drivers"] = {m: [r["drivers"][m] for r in rows] for m in scfg["modes"]}

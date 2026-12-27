@@ -3,7 +3,8 @@ from datetime import timedelta
 import pytest
 
 from pipeline import config
-from pipeline.scoring import c_moisture, c_rain, c_temperature, c_wetness, piecewise, score_rows, lin
+from pipeline.scoring import (c_moisture, c_rain, c_temperature, c_wetness, piecewise,
+                              score_rows, lin, is_mistral_hour, classify_mistral)
 from pipeline.timeutil import iso
 from tests.helpers import NOW, row
 
@@ -52,6 +53,31 @@ def test_wind_curve():
     assert piecewise(4, curve) == 1.0
     assert piecewise(8, curve) == pytest.approx(0.7)
     assert piecewise(30, curve) == 0.0
+
+
+def test_mistral_sector_wrap_around():
+    regime = {"sector_deg": [290, 30], "min_ms": 8, "use_gusts": True}
+    assert is_mistral_hour({"wind_dir_deg": 350, "gust_ms": 9, "wind_ms": 5}, regime)
+    assert is_mistral_hour({"wind_dir_deg": 20, "gust_ms": 9, "wind_ms": 5}, regime)
+    assert not is_mistral_hour({"wind_dir_deg": 180, "gust_ms": 9, "wind_ms": 5}, regime)
+
+
+def test_mistral_uses_gusts_or_mean_wind():
+    gust_regime = {"sector_deg": [290, 30], "min_ms": 8, "use_gusts": True}
+    wind_regime = {"sector_deg": [290, 30], "min_ms": 8, "use_gusts": False}
+    row = {"wind_dir_deg": 300, "gust_ms": 10, "wind_ms": 6}
+    assert is_mistral_hour(row, gust_regime)
+    assert not is_mistral_hour(row, wind_regime)
+
+
+def test_mistral_driver_and_hourly_flag():
+    wind_regimes = {"mistral": {"sector_deg": [290, 30], "min_ms": 8, "use_gusts": False}}
+    rows = mk_rows(temp=12, td=0, wind=12, wet=0)
+    rows[0]["wind_dir_deg"] = 300
+    classify_mistral(rows, wind_regimes)
+    score_rows(rows, "comfort", CFG, 43.21, 5.45, wind_regimes)
+    assert rows[0]["mistral"] is True
+    assert "mistral" in rows[0]["drivers"]["comfort"]
 
 
 def test_perfect_conditions_score_high_and_bounded():

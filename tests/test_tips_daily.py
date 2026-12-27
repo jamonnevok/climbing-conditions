@@ -35,7 +35,8 @@ def test_hours_to_dry():
 
 BASE = dict(day_score=6, t_mean_c=10, t_max_c=14, rh_mean=60, spread_mean_c=6, wind_mean_ms=4, wind_max_ms=6,
             rain_prev48_mm=0, wet_start_mm=0, hours_to_dry=0, sun_fraction=0.1, has_better_window=False,
-            temp_lo=8, temp_hi=18, dry_ok_mm=0.2)
+            temp_lo=8, temp_hi=18, dry_ok_mm=0.2, wind_regime_present=False,
+            mistral_day=False, mistral_hours=0, mistral_wind_max_ms=None)
 
 
 def keys(**over):
@@ -74,6 +75,27 @@ def test_max_tips_respected():
 
 def test_unknown_fact_never_triggers():
     assert "warm" not in keys(t_max_c=None)
+
+
+def test_mistral_tips_each_trigger_only_for_wind_regions():
+    mistral = dict(wind_regime_present=True, mistral_day=True,
+                   mistral_hours=4, mistral_wind_max_ms=10)
+    k = keys(**mistral, wet_start_mm=0.0)
+    assert "mistral_shelter" in k
+    assert "mistral_cold" in k
+    assert "mistral_shelter" not in keys(mistral_day=True)
+
+
+def test_mistral_drying_requires_recent_wetness_or_rain():
+    assert "mistral_drying" not in keys(wind_regime_present=True, mistral_day=True,
+                                        rain_prev48_mm=0, wet_start_mm=0)
+    assert "mistral_drying" in keys(wind_regime_present=True, mistral_day=True,
+                                    rain_prev48_mm=5, wet_start_mm=0)
+
+
+def test_heat_shade_trigger():
+    assert "heat_shade" in keys(wind_regime_present=True, t_max_c=22)
+    assert "heat_shade" not in keys(wind_regime_present=False, t_max_c=22)
 
 
 def test_rules_valid_and_translated():

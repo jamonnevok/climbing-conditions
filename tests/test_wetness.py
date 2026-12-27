@@ -25,6 +25,18 @@ def test_never_negative():
     assert all(r["wet_mm"] == 0 for r in rows)
 
 
+def test_mistral_drying_boost_only_during_mistral_hours():
+    wind_regimes = {"mistral": {"sector_deg": [290, 30], "min_ms": 8,
+                                "use_gusts": True, "drying_boost": 1.5}}
+    normal = row(temp=20, td=10, wind=5, sw=0)
+    mistral = row(temp=20, td=10, wind=5, sw=0)
+    normal["mistral"] = False
+    mistral["mistral"] = True
+    rows = [normal, mistral]
+    simulate(rows, CFG, initial_mm=1.5, wind_regimes=wind_regimes)
+    assert normal["wet_mm"] > mistral["wet_mm"]
+
+
 def test_missing_input_keeps_state_and_flags_hour():
     rows = [row(precip=2, temp=10, td=9, wind=0, sw=0), row(), row(precip=0, temp=10, td=9, wind=0, sw=0)]
     rows[1]["precip_mm"] = None
