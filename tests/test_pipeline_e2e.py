@@ -1,12 +1,13 @@
 """End-to-end pipeline tests with fake providers (no network)."""
 import json
+from copy import deepcopy
 from datetime import timedelta
 
 import pytest
 
 import pipeline.__main__ as cli
 from pipeline import config, history, timeline
-from pipeline.errors import ForecastDownloadError
+from pipeline.errors import ForecastDownloadError, ObservationDownloadError
 from pipeline.process import process_region
 from pipeline.timeutil import floor_hour, iso
 from providers.base import ForecastProvider, ObservationProvider
@@ -58,6 +59,24 @@ def test_process_region_output_shape():
     assert all(s is None or 0 <= s <= 10 for s in h["score"]["comfort"])
     assert out["now"]["comfort"]["score"] is not None
     assert max(h["wet_mm"][:70]) > 0  # rain was registered
+    assert len(h["wind_dir_deg"]) == len(h["gust_ms"]) == len(h["t"])
+
+
+def test_be_namur_legacy_output_regression():
+    import hashlib
+
+    fc, obs = inputs()
+    out = process_region(REGION, fc, obs, CFG, NOW)
+    old_vars = ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "cloud_pct", "sw_wm2")
+    h = out["hourly"]
+    legacy = {
+        "region": out["region"], "now": out["now"], "days": out["days"],
+        "meta": {k: v for k, v in out["meta"].items() if k != "sources"},
+        "sources": {k: v for k, v in out["meta"]["sources"].items() if k in old_vars},
+        "hourly": {k: h[k] for k in ("t", "kind", "fill", *old_vars, "wet_mm", "score", "drivers")},
+    }
+    signature = hashlib.sha256(json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    assert signature == "72f0e9040817a49d734ac35cbb05b0046bdc91b254089efdb9bb9e5ad4c93c98"
 
 
 class FakeFc(ForecastProvider):
@@ -69,9 +88,13 @@ class FakeFc(ForecastProvider):
 
     def fetch(self, regions, run, max_lead, horizon_end):
         FakeFc.calls += 1
-        fc, _ = inputs()
-        fc.meta.update({"resolution": "0p25", "max_lead_h": 132})
-        return {r["id"]: fc for r in regions}
+        out = {}
+        for r in regions:
+            fc, _ = inputs()
+            fc.meta.update({"resolution": r.get("forecast", {}).get("ecmwf", {}).get("resolution", "0p25"),
+                            "max_lead_h": 132})
+            out[r["id"]] = fc
+        return out
 
 
 class BrokenFc(FakeFc):
@@ -91,6 +114,24 @@ class BrokenObs(ObservationProvider):
         raise RuntimeError("simulated IRM outage")
 
 
+class FakeFranceObs(ObservationProvider):
+    name = "meteofrance_obs"
+
+    def fetch(self, region, start, end):
+        obs = deepcopy(inputs()[1])
+        obs.provider = self.name
+        obs.label = "Météo-France fixture"
+        obs.meta.update(last_complete_hour=max(obs.hours), provisional=True)
+        return obs
+
+
+class BrokenFranceArchive(ObservationProvider):
+    name = "meteofrance_archive"
+
+    def fetch(self, region, start, end):
+        raise ObservationDownloadError("archive fixture unavailable")
+
+
 @pytest.fixture
 def sandbox(tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "WORK", tmp_path / "work")
@@ -100,6 +141,9 @@ def sandbox(tmp_path, monkeypatch):
     monkeypatch.setitem(cli.FORECAST, "ecmwf", FakeFc)
     monkeypatch.setitem(cli.FORECAST, "openmeteo", BrokenFc)
     monkeypatch.setitem(cli.OBSERVATION, "irm_aws", FakeObs)
+    monkeypatch.setitem(cli.OBSERVATION, "openmeteo_past", BrokenObs)
+    monkeypatch.setitem(cli.OBSERVATION, "meteofrance_obs", FakeFranceObs)
+    monkeypatch.setitem(cli.OBSERVATION, "meteofrance_archive", BrokenFranceArchive)
     monkeypatch.setitem(cli.OBSERVATION, "openmeteo_past", BrokenObs)
     return tmp_path
 
@@ -120,9 +164,13 @@ def test_full_update_then_reuse_same_run(sandbox):
     n_fc = sum(1 for _ in open(fc_files[0]))
     # second run: same model run -> no new download, no new forecast history
     assert run("update") == 0
-    assert FakeFc.calls == 1
+    assert FakeFc.calls == 2
     d2 = json.loads((sandbox / "dist/data/be-namur/latest.json").read_text())
     assert d2["meta"]["forecast_reused"] is True
+    for region_id in ("fr-calanques", "fr-sainte-victoire"):
+        fr = json.loads((sandbox / f"dist/data/{region_id}/latest.json").read_text())
+        assert fr["meta"]["forecast_provider"] == "ecmwf"
+        assert fr["meta"]["observation_provider"].startswith("meteofrance_obs")
     assert sum(1 for _ in open(fc_files[0])) == n_fc
 
 
@@ -165,6 +213,8 @@ def test_daily_history_observations_only(sandbox):
     assert run("daily-history") == 0
     files = list((sandbox / "history/observed/be-namur").glob("*.csv"))
     assert files
+    for region_id in ("fr-calanques", "fr-sainte-victoire"):
+        assert list((sandbox / f"history/observed/{region_id}").glob("*.csv"))
     lines = open(files[0]).read().strip().splitlines()
     assert 1 < len(lines) <= 25
     assert not (sandbox / "history/forecast").exists()

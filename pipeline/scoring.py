@@ -59,7 +59,32 @@ def c_sun(sf, t, lo, hi, cfg):
     return clip01(side["base"] + side["gain"] * sf)
 
 
-def score_rows(rows: list[dict], mode: str, cfg: dict, lat: float, lon: float) -> None:
+def is_mistral_hour(row: dict, regime: dict | None) -> bool:
+    """Return whether an hourly row matches a configured Mistral wind regime."""
+    if not regime:
+        return False
+    direction = row.get("wind_dir_deg")
+    if direction is None:
+        return False
+    low, high = regime.get("sector_deg", [290, 30])
+    direction = float(direction) % 360
+    in_sector = ((direction >= float(low) or direction <= float(high))
+                 if float(low) > float(high)
+                 else float(low) <= direction <= float(high))
+    if not in_sector:
+        return False
+    speed = row.get("gust_ms") if regime.get("use_gusts") else row.get("wind_ms")
+    return speed is not None and speed >= float(regime.get("min_ms", 0))
+
+
+def classify_mistral(rows: list[dict], wind_regimes: dict | None) -> None:
+    regime = (wind_regimes or {}).get("mistral")
+    for row in rows:
+        row["mistral"] = is_mistral_hour(row, regime)
+
+
+def score_rows(rows: list[dict], mode: str, cfg: dict, lat: float, lon: float,
+               wind_regimes: dict | None = None) -> None:
     """Adds row["score"][mode], row["comp"][mode], row["drivers"][mode]."""
     m = cfg["modes"][mode]
     lo, hi = m["temp_ideal_c"]
@@ -125,7 +150,10 @@ def score_rows(rows: list[dict], mode: str, cfg: dict, lat: float, lon: float) -
             if k == "temperature":
                 name = "temperature_cold" if t < lo else "temperature_warm"
             elif k == "wind":
-                name = "wind_strong" if row["wind_ms"] > peak_lo else "wind_calm"
+                if row.get("mistral") and row["wind_ms"] > peak_lo:
+                    name = "mistral"
+                else:
+                    name = "wind_strong" if row["wind_ms"] > peak_lo else "wind_calm"
             losses.append((loss, name, k))
         losses.sort(reverse=True)
         for loss, name, k in losses:

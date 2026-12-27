@@ -6,6 +6,16 @@ def test_regions_valid():
     r = regions[0]
     assert r["id"] == "be-namur" and abs(r["lat"] - 50.47) < 1e-9 and abs(r["lon"] - 4.87) < 1e-9
     assert r["timezone"] == "Europe/Brussels"
+    provence = {x["id"]: x for x in regions if x["country"] == "FR"}
+    assert provence["fr-calanques"]["stations"]["fixed"] == ["13022003", "13055029", "13005003"]
+    assert provence["fr-sainte-victoire"]["stations"]["fixed"] == ["13111002", "13110003", "13001009"]
+    assert all(x["timezone"] == "Europe/Paris" for x in provence.values())
+    assert all(x["providers"]["forecast"] == ["ecmwf", "openmeteo"] for x in provence.values())
+    assert all(x["providers"]["observation"] ==
+               ["meteofrance_obs", "meteofrance_archive", "openmeteo_past"] for x in provence.values())
+    assert provence["fr-sainte-victoire"]["forecast"]["target_altitude_m"] == 931
+    assert "land_aware_interpolation" not in provence["fr-sainte-victoire"]["forecast"]
+    assert "target_altitude_m" not in provence["fr-calanques"]["forecast"]
 
 
 def test_weights_match_spec():

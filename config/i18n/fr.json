@@ -1,7 +1,7 @@
 {
   "app": {
     "title": "Conditions d'escalade",
-    "subtitle": "Conditions de bloc d'après les prévisions ECMWF et les observations IRM",
+    "subtitle": "Conditions de bloc d'après les prévisions ECMWF et les observations météo régionales",
     "region": "Région",
     "mode": "Mode",
     "comfort": "Confort",
@@ -55,6 +55,8 @@
     "humidity": "Humidité",
     "precipitation": "Précipitations",
     "wind": "Vent",
+    "wind_direction": "Direction du vent",
+    "gust": "Rafales",
     "cloud": "Nébulosité",
     "radiation": "Rayonnement solaire"
   },
@@ -66,6 +68,7 @@
     "rain": "la pluie",
     "wind_calm": "l'absence de vent",
     "wind_strong": "le vent fort",
+    "mistral": "le mistral",
     "sun": "soleil/nuages",
     "cap_active_rain": "la pluie en cours",
     "cap_very_wet": "le rocher très mouillé",
@@ -83,6 +86,10 @@
     "strong_wind": "Vent fort : privilégiez les zones abritées ou plus basses, hors du vent dominant.",
     "warm": "Chaud : privilégiez les faces ombragées ou orientées nord, tôt le matin ou en fin de journée.",
     "cold": "Froid : privilégiez les faces ensoleillées orientées sud ou ouest, en milieu de journée et l'après-midi.",
-    "sun_aspects": "Éclaircies : le rocher orienté est reçoit le soleil le matin, l'ouest l'après-midi."
+    "sun_aspects": "Éclaircies : le rocher orienté est reçoit le soleil le matin, l'ouest l'après-midi.",
+    "mistral_shelter": "Cherchez des faces exposées au sud ou au sud-est, abritées du mistral venant du nord-ouest.",
+    "mistral_drying": "Après la pluie, le mistral sèche rapidement le rocher : les conditions peuvent revenir plus vite que d'habitude.",
+    "mistral_cold": "Avec un mistral fort, il fait plus froid que ne l'indique le thermomètre : choisissez des faces ensoleillées et abritées.",
+    "heat_shade": "Quand il fait chaud, partez tôt ou choisissez des faces ombragées."
   }
 }

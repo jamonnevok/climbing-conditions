@@ -19,13 +19,13 @@ from datetime import datetime, timedelta, timezone
 
 from pipeline.errors import ForecastDownloadError, ParseError
 from pipeline.physics import rh_from_dewpoint, wind_speed
-from pipeline.resample import deaccumulate, to_hourly
-from pipeline.timeutil import iso
+from pipeline.resample import deaccumulate, interp_instant, to_hourly
+from pipeline.timeutil import iso, parse
 
 from .base import ForecastProvider, HourlySeries
 
 log = logging.getLogger(__name__)
-PARAMS = ["2t", "2d", "tp", "10u", "10v", "tcc", "ssrd"]
+PARAMS = ["2t", "2d", "tp", "10u", "10v", "10fg", "tcc", "ssrd", "lsm", "z"]
 
 
 def _ceil_step(hours: float, step: int) -> int:
@@ -93,12 +93,17 @@ class EcmwfProvider(ForecastProvider):
     def fetch(self, regions, run, max_lead, horizon_end):
         client = self._client()
         steps = list(range(0, max_lead + 1, self.step))
+        params = ["2t", "2d", "tp", "10u", "10v", "10fg", "tcc", "ssrd"]
+        if any(r.get("forecast", {}).get("land_aware_interpolation") for r in regions):
+            params.append("lsm")
+        if any(r.get("forecast", {}).get("target_altitude_m") is not None for r in regions):
+            params.append("z")
         with tempfile.TemporaryDirectory(prefix="ecmwf-") as tmp:
             target = os.path.join(tmp, "fc.grib2")
             last_err = None
             for attempt in range(1, self.retries + 1):
                 try:
-                    client.retrieve(**self._req(param=PARAMS, step=steps), date=run.replace(tzinfo=None), target=target)
+                    client.retrieve(**self._req(param=params, step=steps), date=run.replace(tzinfo=None), target=target)
                     last_err = None
                     break
                 except Exception as e:  # network / not yet published
@@ -123,7 +128,7 @@ class EcmwfProvider(ForecastProvider):
             import eccodes
         except ImportError as e:  # pragma: no cover
             raise ParseError(f"eccodes not installed: {e}")
-        pts = {r["id"]: {p: {} for p in PARAMS} for r in regions}
+        raw = {r["id"]: {p: {} for p in PARAMS} for r in regions}
         n = 0
         try:
             with open(path, "rb") as f:
@@ -135,7 +140,7 @@ class EcmwfProvider(ForecastProvider):
                         step = int(eccodes.codes_get(h, "endStep"))
                         for r in regions:
                             near = eccodes.codes_grib_find_nearest(h, r["lat"], r["lon"], npoints=4)
-                            pts[r["id"]][sn][step] = _idw(near)
+                            raw[r["id"]][sn][step] = near
                         n += 1
                     finally:
                         eccodes.codes_release(h)
@@ -143,17 +148,35 @@ class EcmwfProvider(ForecastProvider):
             raise ParseError(f"GRIB decoding failed: {e!r}")
         if n == 0:
             raise ParseError("GRIB file contained no expected messages")
+        pts = {}
+        for r in regions:
+            region_id = r["id"]
+            land_near = next(iter(raw[region_id]["lsm"].values()), None)
+            elev_near = next(iter(raw[region_id]["z"].values()), None)
+            vals = {p: {} for p in PARAMS if p not in ("lsm", "z")}
+            heights = {}
+            for param, steps in vals.items():
+                for step, near in raw[region_id][param].items():
+                    use_land = land_near if r.get("forecast", {}).get("land_aware_interpolation") else None
+                    vals[param][step] = _idw(near, use_land)
+                    if elev_near:
+                        heights[step] = _idw(elev_near, use_land) / 9.80665
+            pts[region_id] = {"values": vals, "grid_elevation_m": heights}
         return pts
 
-    def _to_series(self, region, run, p, max_lead, size_mb) -> HourlySeries:
+    def _to_series(self, region, run, decoded, max_lead, size_mb) -> HourlySeries:
+        p = decoded["values"]
         k = 273.15
-        missing = [v for v in PARAMS if not p[v]]
+        missing = [v for v in ("2t", "2d", "tp", "10u", "10v", "10fg", "tcc", "ssrd") if not p[v]]
         if missing:
             raise ParseError(f"ECMWF parameters missing after decode: {missing}")
         instants = {
             "temp_c": {s: v - k for s, v in p["2t"].items()},
             "dewpoint_c": {s: v - k for s, v in p["2d"].items()},
             "wind_ms": {s: wind_speed(p["10u"][s], p["10v"][s]) for s in p["10u"] if s in p["10v"]},
+            "wind_dir_deg": {s: (math.degrees(math.atan2(-p["10u"][s], -p["10v"][s])) + 360) % 360
+                             for s in p["10u"] if s in p["10v"]},
+            "gust_ms": p["10fg"],
             "cloud_pct": {s: 100.0 * v for s, v in p["tcc"].items()},
         }
         totals = {
@@ -161,26 +184,54 @@ class EcmwfProvider(ForecastProvider):
             "sw_j": deaccumulate(p["ssrd"]),                                          # J/m2
         }
         rows = to_hourly(run, instants, totals, region["lat"], region["lon"], max_lead)
+        target_altitude = region.get("forecast", {}).get("target_altitude_m")
+        if target_altitude is not None:
+            t_rate = region.get("forecast", {}).get("temperature_lapse_c_per_km", 6.5)
+            td_rate = region.get("forecast", {}).get("dewpoint_lapse_c_per_km", 2.0)
+            for hour, row in rows.items():
+                step = int((parse(hour) - run).total_seconds() // 3600)
+                grid_altitude = interp_instant(decoded["grid_elevation_m"], step + 0.5)
+                if grid_altitude is None:
+                    raise ParseError("ECMWF grid elevation is unavailable for altitude correction")
+                delta_km = (target_altitude - grid_altitude) / 1000.0
+                if row.get("temp_c") is not None:
+                    row["temp_c"] += t_rate * delta_km
+                if row.get("dewpoint_c") is not None:
+                    row["dewpoint_c"] += td_rate * delta_km
+                if row.get("temp_c") is not None and row.get("dewpoint_c") is not None:
+                    row["dewpoint_c"] = min(row["dewpoint_c"], row["temp_c"])
+                    row["rh"] = rh_from_dewpoint(row["temp_c"], row["dewpoint_c"])
         for row in rows.values():
             if row["temp_c"] is not None and row["dewpoint_c"] is not None:
                 row["dewpoint_c"] = min(row["dewpoint_c"], row["temp_c"])
                 row["rh"] = rh_from_dewpoint(row["temp_c"], row["dewpoint_c"])
             else:
                 row["rh"] = None
-        src = {v: self.label for v in ("temp_c", "dewpoint_c", "precip_mm", "wind_ms", "cloud_pct", "sw_wm2")}
+        src = {v: self.label for v in ("temp_c", "dewpoint_c", "precip_mm", "wind_ms", "wind_dir_deg",
+                                        "gust_ms", "cloud_pct", "sw_wm2")}
         src["rh"] = f"derived from {self.label} 2t/2d"
         return HourlySeries(kind="forecast", provider=self.name, label=self.label, hours=rows, run=iso(run),
                             sources=src, meta={"resolution": self.resol, "max_lead_h": max_lead,
-                                               "download_mb": round(size_mb, 1), "time_step_h": self.step})
+                                               "download_mb": round(size_mb, 1), "time_step_h": self.step,
+                                               "grid_elevation_m": decoded["grid_elevation_m"]})
 
 
-def _idw(near) -> float:
+def _idw(near, land_near=None) -> float:
     """Inverse-distance weighting of the 4 nearest grid points."""
-    vals = [(getattr(x, "value", None) if not isinstance(x, dict) else x["value"],
-             getattr(x, "distance", None) if not isinstance(x, dict) else x["distance"]) for x in near]
+    def field(point, name):
+        return getattr(point, name, None) if not isinstance(point, dict) else point.get(name)
+
+    land = {}
+    if land_near:
+        land = {(round(field(x, "lat"), 4), round(field(x, "lon"), 4)): field(x, "value") for x in land_near}
+    points = list(near)
+    if land:
+        cells = [x for x in points if land.get((round(field(x, "lat"), 4), round(field(x, "lon"), 4)), 0) >= 0.5]
+        points = cells or points[:1]
+    vals = [(field(x, "value"), field(x, "distance")) for x in points]
     for v, d in vals:
         if d is not None and d < 1e-6:
             return float(v)
-    ws = [(v, 1.0 / d) for v, d in vals if d]
+    ws = [(v, 1.0 / d) for v, d in vals if v is not None and d]
     tot = sum(w for _, w in ws)
     return float(sum(v * w for v, w in ws) / tot)

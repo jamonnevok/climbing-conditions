@@ -230,7 +230,7 @@ Add an entry to `config/regions.yaml`. No code change is needed:
       forecast: [ecmwf, openmeteo]
       observation: [irm_aws, openmeteo_past]
 ```
-Then run **update-weather** once so the new region gets data. Stations are discovered dynamically: the nearest active stations within `max_distance_km` are used per variable, and single missing hours are taken from the next station (labelled in the Sources table). The ECMWF file is downloaded **once** for all regions that share a provider chain.
+Then run **update-weather** once so the new region gets data. Belgian stations are discovered dynamically: the nearest active stations within `max_distance_km` are used per variable, and missing values are taken from the next station. French regions use the fixed station order in `stations.fixed`, then the department archive and Open-Meteo past data as per-variable fallbacks. ECMWF downloads are grouped by resolution.
 
 ### Tune the score
 `config/scoring.yaml` holds the ideal temperature bands and weights per mode, humidity and dewpoint-spread thresholds, the wind curve, the rain thresholds, the wetness/drying coefficients, the caps, the daytime hours, the window lengths, and the driver thresholds. After pushing a change, the site is re-scored with the same weather inputs, so you can compare the effect directly.
@@ -240,8 +240,10 @@ Then run **update-weather** once so the new region gets data. Stations are disco
 
 ### Other settings
 `config/pipeline.yaml`:
-- `forecast.ecmwf.resolution`: `"0p25"` (default) or `"0p1"`. `0p1` is verified, but the download is about 6× larger and arrives about 2 h later.
+- `forecast.ecmwf.resolution`: default `"0p25"`; override per region under `forecast.ecmwf.resolution` (the French regions use `"0p1"`). `0p1` uses larger downloads.
 - Forecast horizon, observation lookback, and history on/off.
+
+Regional forecast settings in `config/regions.yaml` include `land_aware_interpolation` (exclude ECMWF sea cells for regions where enabled), `target_altitude_m`, and configurable temperature/dewpoint lapse rates. Sainte-Victoire currently targets 931 m; Namur and Calanques have no altitude adjustment. Set the GitHub Actions secret `METEOFRANCE_API_KEY` for DPObs live observations; if it is absent or unavailable, the pipeline warns and falls back to the public archive and then Open-Meteo past data.
 
 ---
 
@@ -295,17 +297,13 @@ Rows are de-duplicated and never rewritten.
 
 ---
 
-## 10. Extending to France
+## 10. French regions and calibration
 
-The scoring engine, tips, frontend and workflows are country-independent. A French region needs:
-1. **Forecast:** nothing new. ECMWF is global; add the region to `regions.yaml`.
-2. **Observations:** a French station source must be **researched and verified before use** (not done in v1). Météo-France publishes open observation data, but which dataset to use, how to access it, whether a key is needed, and its field names, units and update delay have **not** been verified. Until then a French region can use `observation: [openmeteo_past]` (modelled, labelled as such). The commented example in `regions.yaml` shows this.
-3. **To add the real source:**
-   - Implement a class in `providers/` that subclasses `ObservationProvider`, with `fetch(region, start, end) -> HourlySeries` returning hourly rows in the normalised units (see `providers/base.py`).
-   - Register it in `providers/registry.py`.
-   - Add tests with a real sample response.
-   - Add a check to `scripts/step0_verify.py`.
-   - If a key is needed, store it as a GitHub Actions **secret** and read it from an environment variable in the provider. Never put it in the code, the JSON or the frontend.
+The Provence regions use ECMWF IFS 0.1° forecasts, fixed station lists, Météo-France DPObs v2 live observations (when `METEOFRANCE_API_KEY` is configured), the public department-13 hourly archive for hours older than the 24-hour live window, and Open-Meteo past data as the final fallback. The `daily-history` workflow runs every six hours and records observations without downloading a forecast or deploying the site.
+
+The French station list is intentionally fixed in `config/regions.yaml`; the first station is tried first and remaining stations fill missing variables or hours. The provider requests hourly GeoJSON from `/station/horaire` using the `apikey` header. As in the IRM AWS convention, values timestamped at `HH:00 UTC` describe `[HH-1:00, HH:00)` and are keyed by the hour start. The DPObs endpoint is throttled below 60 requests per minute and retries HTTP 429 responses.
+
+Parameters to calibrate include the regional ECMWF resolution, land-aware interpolation flag, target altitude and lapse rates, the fixed station ordering, wetness coefficients, and any regional wind-regime settings. Météo-France API keys are Actions secrets and are exposed only to the observation steps that need them.
 
 ---
 
@@ -324,6 +322,7 @@ Step 0 (2026-11-12, real requests from a GitHub-hosted runner) **verified**:
   - About 1.5–2 h latency; data flagged as not yet validated.
 - **IRM ALARO** forecast folder is public (4 runs kept). **Disabled in v1**: the file format is not verified.
 - **Open-Meteo** `ecmwf_ifs025`: all 7 hourly variables over 144 h.
+- **Provence configuration:** DPObs v2, the department-13 archive, and French regional interpolation/altitude settings are implemented with unit and fallback tests. Live credentials and the original `step0_fixtures` artifact are not included in this repository checkout.
 
 **Unverified assumptions** (also marked in code comments):
 - The IRM `timestamp` marks the *end* of the 10-minute interval.
@@ -332,11 +331,13 @@ Step 0 (2026-11-12, real requests from a GitHub-hosted runner) **verified**:
 - The 06/18 UTC runs' range beyond 120 h; the code probes availability instead of assuming it.
 - Open-Meteo's `past_days` parameter, and its "preceding hour" convention for precipitation and radiation. Run `step0-verify` to test `past_days`.
 - Open-Meteo does not expose the model run time.
+- DPObs values are normalized as `t`/`td` in kelvin, `u` in percent, `rr1` in mm, and `ff`/`raf` in m/s; archive `T`/`TD` are Celsius and the other fields use the same normalized units.
 - The `aws`/`google` ECMWF mirrors. They are not used by default.
 
 **Licences and attribution:**
 - ECMWF open data: CC BY 4.0, © ECMWF.
 - IRM/KMI open data: CC BY 4.0.
+- Météo-France open data: Licence Ouverte 2.0.
 - Open-Meteo: free for **non-commercial use only**, with limits of 10 000 calls/day; data CC BY 4.0. This app makes at most 2 calls per run, and only when a primary source fails.
 
 Attribution is shown in the app footer. IRM asks users to download each piece of data once and avoid heavy repeated querying; this app makes a few small requests per manual refresh. The unofficial IRM mobile-app API is **not used**: it has no published terms and provides forecasts only.

@@ -1,7 +1,7 @@
 {
   "app": {
     "title": "Climbing Conditions",
-    "subtitle": "Bouldering conditions from ECMWF forecasts and IRM/KMI observations",
+    "subtitle": "Bouldering conditions from ECMWF forecasts and regional weather observations",
     "region": "Region",
     "mode": "Mode",
     "comfort": "Comfort",
@@ -55,6 +55,8 @@
     "humidity": "Humidity",
     "precipitation": "Precipitation",
     "wind": "Wind",
+    "wind_direction": "Wind direction",
+    "gust": "Wind gust",
     "cloud": "Cloud cover",
     "radiation": "Solar radiation"
   },
@@ -66,6 +68,7 @@
     "rain": "rain",
     "wind_calm": "lack of wind",
     "wind_strong": "strong wind",
+    "mistral": "mistral",
     "sun": "sun/cloud",
     "cap_active_rain": "active rain",
     "cap_very_wet": "very wet rock",
@@ -83,6 +86,10 @@
     "strong_wind": "Strong wind: favour sheltered or lower locations, out of the main wind.",
     "warm": "Warm: favour shaded or north-facing aspects, and go early morning or late evening.",
     "cold": "Cold: favour sun-exposed south- or west-facing aspects, around midday and afternoon.",
-    "sun_aspects": "Sunny spells: east-facing rock gets the morning sun, west-facing rock the afternoon sun."
+    "sun_aspects": "Sunny spells: east-facing rock gets the morning sun, west-facing rock the afternoon sun.",
+    "mistral_shelter": "Look for south- or south-east-facing faces sheltered from the north-west mistral.",
+    "mistral_drying": "After rain, the mistral should dry the rock quickly, so conditions may recover faster than usual.",
+    "mistral_cold": "With a strong mistral it feels colder than the thermometer says, so pick sunny, sheltered faces.",
+    "heat_shade": "When it is hot, go early or pick shaded faces."
   }
 }
