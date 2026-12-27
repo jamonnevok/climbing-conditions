@@ -20,15 +20,42 @@ regions:
       forecast: [ecmwf, openmeteo]
       observation: [irm_aws, openmeteo_past]
 
-# Example for a future French region (disabled: observation source for France
-# still has to be researched, see README "Extending to France").
-#  - id: fr-fontainebleau
-#    country: FR
-#    name: {en: "Fontainebleau", fr: "Fontainebleau"}
-#    lat: 48.40
-#    lon: 2.65
-#    timezone: Europe/Paris
-#    stations: {max_distance_km: 60, max_candidates: 3, min_completeness: 0.7}
-#    providers:
-#      forecast: [ecmwf, openmeteo]
-#      observation: [openmeteo_past]
+  - id: fr-calanques
+    country: FR
+    name: {en: "Calanques", fr: "Calanques"}
+    lat: 43.21
+    lon: 5.45
+    timezone: Europe/Paris
+    stations:
+      fixed: ["13022003", "13055029", "13005003"]
+    providers:
+      forecast: [ecmwf, openmeteo]
+      observation: [meteofrance_obs, meteofrance_archive, openmeteo_past]
+    forecast:
+      ecmwf:
+        resolution: "0p1"
+      land_aware_interpolation: true
+    wind_regimes:
+      mistral: {sector_deg: [290, 30], min_ms: 8, use_gusts: true}
+      drying_boost: 1.5
+
+  - id: fr-sainte-victoire
+    country: FR
+    name: {en: "Sainte-Victoire", fr: "Sainte-Victoire"}
+    lat: 43.53
+    lon: 5.60
+    timezone: Europe/Paris
+    stations:
+      fixed: ["13111002", "13110003", "13001009"]
+    providers:
+      forecast: [ecmwf, openmeteo]
+      observation: [meteofrance_obs, meteofrance_archive, openmeteo_past]
+    forecast:
+      ecmwf:
+        resolution: "0p1"
+      target_altitude_m: 931
+      temperature_lapse_c_per_km: 6.5
+      dewpoint_lapse_c_per_km: 2.0
+    wind_regimes:
+      mistral: {sector_deg: [290, 30], min_ms: 8, use_gusts: true}
+      drying_boost: 1.5
