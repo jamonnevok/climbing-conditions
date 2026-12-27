@@ -168,15 +168,19 @@ DP = "https://public-api.meteofrance.fr/public/DPObs/v2"
 ELEVATION_URL = "https://api.open-meteo.com/v1/elevation"
 FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 CLIMATE_DATASET = "https://www.data.gouv.fr/api/1/datasets/6569b4473bedf2e7abad3b72/"
+CLIMATE_DATASETS = {
+    "primary": CLIMATE_DATASET,
+    "complementary": "https://www.data.gouv.fr/api/1/datasets/donnees-climatologiques-de-base-horaires-stations-complementaires/",
+}
 FIXTURES = Path("step0_fixtures")
 VARIABLES = {
     "temperature": ("t",),
     "rh": ("u",),
     "dewpoint": ("td",),
-    "precipitation": ("rr_per",),
+    "precipitation": ("rr1", "rr_per"),
     "wind_speed": ("ff",),
     "wind_direction": ("dd",),
-    "gusts": ("fxi10",),
+    "gusts": ("raf", "fxi10"),
     "radiation": ("ray_glo01",),
     "sunshine": ("insolh",),
 }
@@ -243,26 +247,36 @@ def parse_response(response):
         rows = list(csv.DictReader(io.StringIO(text), dialect=dialect))
         return "csv", rows, {}
     units = payload.get("units", {}) if isinstance(payload, dict) else {}
+    is_geojson = (isinstance(payload, dict) and
+                  (payload.get("type") == "Feature" or isinstance(payload.get("features"), list)))
     if isinstance(payload, list):
-        rows = payload
+        records = payload
+        is_geojson = bool(records) and all(isinstance(item, dict) and item.get("type") == "Feature"
+                                           for item in records)
     elif isinstance(payload, dict) and isinstance(payload.get("features"), list):
+        records = payload["features"]
+    elif isinstance(payload, dict) and payload.get("type") == "Feature":
+        records = [payload]
+    elif isinstance(payload, dict):
+        records = [payload]
+    else:
+        raise VerificationError("Unsupported response format")
+    if is_geojson:
         rows = []
-        for feature in payload["features"]:
+        for feature in records:
+            if not isinstance(feature, dict) or not isinstance(feature.get("properties"), dict):
+                raise VerificationError("Unsupported response records")
             row = dict(feature.get("properties") or {})
             geometry = feature.get("geometry") or {}
             coords = geometry.get("coordinates")
             if geometry.get("type") == "Point" and isinstance(coords, list) and len(coords) >= 2:
                 row["_geojson_lon"], row["_geojson_lat"] = coords[:2]
             rows.append(row)
-    elif isinstance(payload, dict) and payload.get("type") == "Feature":
-        rows = [payload.get("properties") or {}]
-    elif isinstance(payload, dict):
-        rows = [payload]
     else:
-        raise VerificationError("Unsupported response format")
+        rows = records
     if not all(isinstance(row, dict) for row in rows):
         raise VerificationError("Unsupported response records")
-    return "geojson" if isinstance(payload, dict) and "features" in payload else "json", rows, units
+    return "geojson" if is_geojson else "json", rows, units
 
 
 def field(row, *names):
@@ -359,12 +373,15 @@ def timestamp(value):
 def measurement_summary(samples, expected_times, interval, now):
     """Count only unique returned validity times close to requested slots."""
     fields, types, nulls, units, formats = set(), {}, {}, {}, set()
-    matched, latest, response_count = {}, None, 0
+    matched, latest, response_count, sample_record = {}, None, 0, None
     for requested, response_format, rows, observed_units in samples:
         formats.add(response_format)
         if isinstance(observed_units, dict):
             units.update(observed_units)
         for row in rows:
+            row = {k: v for k, v in row.items() if not k.startswith("_geojson_")}
+            if sample_record is None:
+                sample_record = row
             response_count += 1
             fields.update(row)
             for name, value in row.items():
@@ -379,7 +396,8 @@ def measurement_summary(samples, expected_times, interval, now):
                 matched[valid] = row
     completeness = {}
     for variable, aliases in VARIABLES.items():
-        present = next((name for name in fields if name.lower() in aliases), None)
+        present = next((name for alias in aliases for name in sorted(fields)
+                        if name.lower() == alias), None)
         count = sum(1 for row in matched.values() if present is not None
                     and field(row, present) not in (None, ""))
         completeness[variable] = {
@@ -389,6 +407,7 @@ def measurement_summary(samples, expected_times, interval, now):
         }
     return {
         "format": sorted(formats), "fields": sorted(fields),
+        "sample_record": sample_record,
         "types": {k: sorted(v) for k, v in sorted(types.items())},
         "null_counts": nulls, "response_records": response_count,
         "unique_matching_timestamps": len(matched), "completeness": completeness,
@@ -469,6 +488,7 @@ def france_observations(secret, elevations, now, clock_utc=None):
             else:
                 samples.append((when, *record))
         summary = measurement_summary(samples, times, interval, clock_utc())
+        summary["sample_record"] = clean(summary["sample_record"], secret)
         summary["request_errors"] = errors
         summary["status"] = ("failed" if len(samples) != len(times) else
                              "verified" if summary["unique_matching_timestamps"] else "unverified")
@@ -563,9 +583,7 @@ def provence_ecmwf():
     for resolution in ("0p25", "0p1"):
         try:
             c = Client(source="ecmwf", model="ifs", resol=resolution)
-            request = {"type": "fc", "stream": "oper"}
-            if resolution == "0p1":
-                request["levtype"] = "sfc"
+            request = {"type": "fc", "stream": "oper", "levtype": "sfc"}
             run = c.latest(**request, param="2t", step=0)
             try:
                 gust_run = c.latest(**request, param="10fg", step=3)
@@ -574,6 +592,7 @@ def provence_ecmwf():
             except Exception as exc:
                 gust = {"status": "unverified", "error": safe_error(exc)}
             cells = {name: {} for name in REGIONS}
+            metadata = {}
             with tempfile.TemporaryDirectory() as tmp:
                 path = os.path.join(tmp, "mask.grib2")
                 c.retrieve(**request, param=["lsm", "z"], step=0, date=run, target=path)
@@ -583,6 +602,13 @@ def provence_ecmwf():
                             short = eccodes.codes_get(handle, "shortName")
                             if short not in ("lsm", "z"):
                                 continue
+                            meta = {key: eccodes.codes_get(handle, key)
+                                    for key in ("typeOfLevel", "level", "step", "units")}
+                            if (short in metadata or meta["typeOfLevel"] != "surface"
+                                    or meta["level"] != 0 or meta["step"] != 0
+                                    or (short == "z" and meta["units"] != "m**2 s**-2")):
+                                raise VerificationError("Unexpected mask or geopotential field")
+                            metadata[short] = meta
                             for name, (lat, lon) in REGIONS.items():
                                 near = eccodes.codes_grib_find_nearest(handle, lat, lon, npoints=4)
                                 cells[name][short] = [{
@@ -608,7 +634,8 @@ def provence_ecmwf():
             result[resolution] = {
                 "status": "verified", "run": run.isoformat(),
                 "gust": gust,
-                "cells": cells, "elevation_note": "geopotential divided by standard gravity 9.80665 m/s²",
+                "cells": cells, "field_metadata": metadata,
+                "elevation_note": "surface step 0 geopotential divided by standard gravity 9.80665 m/s²",
             }
         except Exception as exc:
             result[resolution] = {"status": "failed", "error": safe_error(exc)}
@@ -625,11 +652,18 @@ def public_url(url):
 def climate_resources(resources, now):
     selected = []
     for resource in resources:
-        text = str(resource.get("title", "")) + " " + str(resource.get("url", ""))
-        match = re.search(r"(?i)H_13_(\d{4})-(\d{4})\.csv\.gz", text)
+        match = climate_period(resource)
         if match and int(match.group(1)) <= now.year and int(match.group(2)) >= (now - timedelta(days=30)).year:
             selected.append(resource)
     return selected
+
+
+def climate_period(resource):
+    for text in (str(resource.get("title", "")), urlsplit(str(resource.get("url", ""))).path):
+        match = re.search(r"(?i)(?:HOR(?:-COMP)?_departement_13_periode_|H_13_)(\d{4})-(\d{4})(?!\d)", text)
+        if match:
+            return match
+    return None
 
 
 def climate_archive(observations, now):
@@ -638,10 +672,26 @@ def climate_archive(observations, now):
         for r in region.get("recommendations", [])
     }
     try:
-        response = requests.get(CLIMATE_DATASET, timeout=60)
-        response.raise_for_status()
-        resources = climate_resources(response.json().get("resources", []), now)
-        if not resources:
+        resources = []
+        datasets = {}
+        for dataset, dataset_url in CLIMATE_DATASETS.items():
+            response = requests.get(dataset_url, timeout=60)
+            response.raise_for_status()
+            catalog = response.json().get("resources")
+            if not isinstance(catalog, list):
+                raise VerificationError("Unknown climate dataset schema")
+            selected = climate_resources(catalog, now)
+            current = [r for r in selected if int(climate_period(r).group(1)) <= now.year
+                       <= int(climate_period(r).group(2))]
+            datasets[dataset] = {
+                "status": "verified" if current else "unverified",
+                "resource_count": len(catalog),
+                "current_files": [{"title": r.get("title"),
+                                   "name": urlsplit(r.get("url", "")).path.rsplit("/", 1)[-1]}
+                                  for r in current],
+            }
+            resources.extend((dataset, resource) for resource in selected)
+        if not any(d["current_files"] for d in datasets.values()):
             raise VerificationError("Current department 13 file not found")
         files = []
         counts = {s: {} for s in recommendations}
@@ -649,7 +699,7 @@ def climate_archive(observations, now):
         present = set()
         available = set()
         start = now - timedelta(days=30)
-        for resource in resources:
+        for dataset, resource in resources:
             url = resource["url"]
             with requests.get(url, timeout=120, stream=True) as r:
                 r.raise_for_status()
@@ -677,16 +727,17 @@ def climate_archive(observations, now):
                             for variable, col in aliases.items():
                                 if col and row.get(col) not in (None, ""):
                                     counts[sid][variable] = counts[sid].get(variable, 0) + 1
-                files.append({"url": public_url(url), "size_bytes": resource.get("filesize") or
+                files.append({"dataset": dataset, "title": resource.get("title"),
+                              "name": urlsplit(url).path.rsplit("/", 1)[-1],
+                              "url": public_url(url), "size_bytes": resource.get("filesize") or
                               number(r.headers.get("Content-Length")), "columns": columns, "mapping": aliases})
         years = set()
-        for resource in resources:
-            match = re.search(r"(?i)H_13_(\d{4})-(\d{4})\.csv\.gz",
-                              str(resource.get("title", "")) + " " + str(resource.get("url", "")))
+        for _, resource in resources:
+            match = climate_period(resource)
             years.update(range(int(match.group(1)), int(match.group(2)) + 1))
         window_complete = all(year in years for year in range(start.year, now.year + 1))
         return {"status": "verified" if recommendations and window_complete else "unverified",
-                "files": files, "window_start_utc": start.isoformat(),
+                "datasets": datasets, "files": files, "window_start_utc": start.isoformat(),
                 "window_end_utc": now.isoformat(), "expected_hours": 720,
                 "all_window_years_covered": window_complete,
                 "stations": {s: {"appears_in_file": s in present, "appears_in_last_30_days": bool(seen[s]),
@@ -716,8 +767,6 @@ def report_status(value):
             return "failed"
         if "unverified" in statuses:
             return "unverified"
-    elif isinstance(value, str) and "unverified" in value.lower():
-        return "unverified"
     return "verified"
 
 
@@ -753,8 +802,8 @@ def markdown_report(report):
                 cell_rows.append((resolution, region, point["latitude"], point["longitude"],
                                   point["distance_km"], point["land_fraction"], point["elevation_m"]))
     table(["Resolution", "Region", "Latitude", "Longitude", "Distance km", "Land fraction", "Elevation m"], cell_rows)
-    table(["Resolution", "Status", "Run", "Latest 10fg run", "10fg in latest run", "Error"], [
-        (res, r.get("status"), r.get("run"), r.get("gust", {}).get("latest_run"),
+    table(["Resolution", "Status", "Run", "Field metadata", "Latest 10fg run", "10fg in latest run", "Error"], [
+        (res, r.get("status"), r.get("run"), r.get("field_metadata"), r.get("gust", {}).get("latest_run"),
          r.get("gust", {}).get("in_latest_run"), r.get("error") or r.get("gust", {}).get("error"))
         for res, r in checks.get("provence_ecmwf", {}).items()])
     obs = checks.get("meteofrance_observations", {})
@@ -790,8 +839,9 @@ def markdown_report(report):
     lines += ["### Hourly climate archive", ""]
     climate = checks.get("climate_archive", {})
     table(["Item", "Result"], [(k, v) for k, v in climate.items() if k not in ("stations", "files")])
-    table(["URL", "Size bytes", "Columns", "Candidate mappings"], [
-        (f["url"], f["size_bytes"], f["columns"], f["mapping"]) for f in climate.get("files", [])])
+    table(["Dataset", "Resource title", "File", "URL", "Size bytes", "Columns", "Candidate mappings"], [
+        (f["dataset"], f["title"], f["name"], f["url"], f["size_bytes"], f["columns"], f["mapping"])
+        for f in climate.get("files", [])])
     table(["Station", "Present in file", "Present in window", "Hours", "Completeness (fraction of 720 hours)"], [
         (s, v["appears_in_file"], v["appears_in_last_30_days"], v["rows"], v["completeness"])
         for s, v in climate.get("stations", {}).items()])

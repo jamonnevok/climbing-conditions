@@ -74,6 +74,27 @@ class StepZeroTests(unittest.TestCase):
         self.assertEqual(fmt, "csv")
         self.assertEqual(rows[0]["Id_station"], "13000001")
 
+    def test_feature_arrays_expose_measurements_and_latest_time(self):
+        features = [
+            {"type": "Feature", "geometry": {"type": "Point", "coordinates": [5.45, 43.21]},
+             "properties": {"validity_time": t.isoformat(), "t": 290, "rr1": 0, "raf": 4,
+                            "Authorization": "secret-value"}}
+            for t in (NOW - timedelta(hours=2), NOW - timedelta(hours=1))
+        ]
+        fmt, rows, units = verify.parse_response(Response(features))
+        self.assertEqual(fmt, "geojson")
+        summary = verify.measurement_summary([(NOW - timedelta(hours=1), fmt, rows, units)],
+                                             [NOW - timedelta(hours=1)], timedelta(hours=1), NOW)
+        self.assertEqual(summary["latest_validity_time"], (NOW - timedelta(hours=1)).isoformat())
+        self.assertEqual(summary["latency_seconds"], 3600)
+        self.assertIn("rr1", summary["fields"])
+        self.assertNotIn("properties", summary["fields"])
+        self.assertNotIn("_geojson_lon", summary["fields"])
+        self.assertEqual(summary["sample_record"]["t"], 290)
+        self.assertEqual(summary["completeness"]["precipitation"]["field"], "rr1")
+        self.assertEqual(summary["completeness"]["gusts"]["field"], "raf")
+        self.assertIsNone(summary["completeness"]["rh"]["field"])
+
     def test_fixture_refuses_secrets_and_headers(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(verify, "FIXTURES", Path(tmp)):
             with self.assertRaises(verify.VerificationError):
@@ -123,9 +144,8 @@ class StepZeroTests(unittest.TestCase):
                 if endpoint == "/liste-stations":
                     return Response([{"id_station": "13000001", "nom_usuel": "Synthetic",
                                       "latitude": 43.38, "longitude": 5.50, "altitude": 200}])
-                return Response({"type": "FeatureCollection", "features": [{
-                    "properties": {"validity_time": params["date"], "t": 290, "u": None}
-                }]})
+                return Response([{"type": "Feature", "geometry": {"type": "Point", "coordinates": [5.5, 43.38]},
+                                  "properties": {"validity_time": params["date"], "t": 290, "u": None}}])
 
         elevations = {name: {"elevation_m": 100} for name in verify.REGIONS}
         with tempfile.TemporaryDirectory() as tmp, patch.object(verify, "FIXTURES", Path(tmp)), \
@@ -140,10 +160,11 @@ class StepZeroTests(unittest.TestCase):
             self.assertEqual(region["stations_within_40km"][0]["hourly"]
                              ["completeness"]["temperature"]["fraction"], 1)
         self.assertEqual(report["six_minute"]["unique_matching_timestamps"], 240)
+        self.assertNotIn("apikey", report["six_minute"]["sample_record"])
         hourly = [c[1]["date"] for c in calls if c[0] == "/station/horaire"]
         self.assertEqual(hourly[0], "2026-12-26T13:00:00Z")
         self.assertEqual(hourly[-1], "2026-12-27T12:00:00Z")
-        self.assertEqual(verify.report_status(report), "unverified")
+        self.assertEqual(verify.report_status(report), "verified")
 
     def test_missing_secret_is_unverified_and_does_not_make_requests(self):
         with patch.object(verify.requests, "Session", side_effect=AssertionError):
@@ -151,25 +172,29 @@ class StepZeroTests(unittest.TestCase):
         self.assertEqual(result["status"], "unverified")
 
     def test_archive_resources_include_previous_year_when_window_crosses_year(self):
-        resources = [{"title": f"H_13_{years}.csv.gz", "url": "https://example.test/data"}
+        resources = [{"title": f"HOR_departement_13_periode_{years}", "url": "https://example.test/data"}
                      for years in ("2023-2024", "2025-2026", "2027-2028")]
+        resources.append({"title": "HOR_departement_130_periode_2027-2028", "url": "https://example.test/data"})
         selected = verify.climate_resources(resources, datetime(2027, 1, 10, tzinfo=timezone.utc))
         self.assertEqual([r["title"] for r in selected],
-                         ["H_13_2025-2026.csv.gz", "H_13_2027-2028.csv.gz"])
+                         ["HOR_departement_13_periode_2025-2026", "HOR_departement_13_periode_2027-2028"])
+        self.assertIsNotNone(verify.climate_period({"title": "other", "url": "https://example.test/H_13_2025-2026.csv.gz"}))
 
     def test_climate_stream_counts_station_rows_and_marks_missing_columns(self):
         compressed = gzip.compress(b"NUM_POSTE;AAAAMMJJHH;T;U\n"
                                    b"13000001;2026122710;9.2;\n"
                                    b"13000001;2026122711;;55\n"
                                    b"13000001;2020010100;3;20\n")
-        resource = {"title": "H_13_2025-2026.csv.gz",
+        resource = {"title": "HOR_departement_13_periode_2025-2026",
                     "url": "https://example.test/data.csv.gz", "filesize": len(compressed)}
+        complement = {"title": "HOR-COMP_departement_13_periode_2025-2026",
+                      "url": "https://example.test/comp.csv.gz"}
 
         class FakeResponse:
-            def __init__(self, dataset=False):
+            def __init__(self, resource_list=None):
                 self.raw = io.BytesIO(compressed)
                 self.headers = {}
-                self.dataset = dataset
+                self.resource_list = resource_list
 
             def __enter__(self):
                 return self
@@ -181,10 +206,14 @@ class StepZeroTests(unittest.TestCase):
                 pass
 
             def json(self):
-                return {"resources": [resource]}
+                return {"resources": self.resource_list}
 
         def fake_get(url, **kwargs):
-            return FakeResponse(dataset=url == verify.CLIMATE_DATASET)
+            if url == verify.CLIMATE_DATASETS["primary"]:
+                return FakeResponse([resource])
+            if url == verify.CLIMATE_DATASETS["complementary"]:
+                return FakeResponse([complement])
+            return FakeResponse()
 
         observations = {"regions": {"r": {"recommendations": [{"id": "13000001"}]}}}
         with patch.object(verify.requests, "get", side_effect=fake_get):
@@ -195,9 +224,15 @@ class StepZeroTests(unittest.TestCase):
         self.assertAlmostEqual(station["completeness"]["temperature"], round(1 / 720, 3))
         self.assertIsNone(station["completeness"]["precipitation"])
         self.assertEqual(report["files"][0]["columns"], ["NUM_POSTE", "AAAAMMJJHH", "T", "U"])
+        self.assertEqual(report["datasets"]["primary"]["current_files"][0]["title"], resource["title"])
+        self.assertEqual(report["datasets"]["complementary"]["current_files"][0]["title"], complement["title"])
+        self.assertEqual(report["files"][0]["name"], "data.csv.gz")
+        self.assertEqual({f["dataset"] for f in report["files"]}, {"primary", "complementary"})
 
     def test_ecmwf_grid_is_reported_even_if_gust_lookup_fails(self):
         class FakeClient:
+            messages = b"lsm\nz\n"
+
             def __init__(self, **kwargs):
                 pass
 
@@ -207,19 +242,25 @@ class StepZeroTests(unittest.TestCase):
                 return NOW
 
             def retrieve(self, **kwargs):
-                Path(kwargs["target"]).write_bytes(b"lsm\nz\n")
+                if kwargs["levtype"] != "sfc":
+                    raise ValueError("surface fields required")
+                Path(kwargs["target"]).write_bytes(self.messages)
 
         def new_message(stream):
             return stream.readline().decode().strip() or None
 
         def nearest(handle, lat, lon, npoints):
             return [types.SimpleNamespace(lat=lat + i * 0.1, lon=lon, distance=i,
-                                          value=0.5 if handle == "lsm" else 980.665)
+                                          value=(0 if i == 0 else
+                                                 0.5 if handle == "lsm" else 980.665))
                     for i in range(npoints)]
 
         eccodes = types.ModuleType("eccodes")
         eccodes.codes_grib_new_from_file = new_message
-        eccodes.codes_get = lambda handle, key: handle
+        eccodes.codes_get = lambda handle, key: {
+            "shortName": handle, "typeOfLevel": "surface", "level": 0, "step": 0,
+            "units": "m**2 s**-2" if handle == "z" else "(0 - 1)",
+        }[key]
         eccodes.codes_grib_find_nearest = nearest
         eccodes.codes_release = lambda handle: None
         parent = types.ModuleType("ecmwf")
@@ -230,9 +271,24 @@ class StepZeroTests(unittest.TestCase):
         for resolution in ("0p25", "0p1"):
             self.assertEqual(result[resolution]["status"], "verified")
             self.assertEqual(result[resolution]["gust"]["status"], "unverified")
-            cell = result[resolution]["cells"]["fr-calanques"][0]
+            sea, cell = result[resolution]["cells"]["fr-calanques"][:2]
+            self.assertEqual(sea["land_fraction"], 0)
+            self.assertEqual(sea["elevation_m"], 0)
             self.assertEqual(cell["land_fraction"], 0.5)
             self.assertAlmostEqual(cell["elevation_m"], 100)
+            self.assertEqual(result[resolution]["field_metadata"]["z"]["typeOfLevel"], "surface")
+
+        old_get = eccodes.codes_get
+        eccodes.codes_get = lambda handle, key: ("isobaricInhPa" if handle == "z" and key == "typeOfLevel"
+                                                 else old_get(handle, key))
+        with patch.dict("sys.modules", {"eccodes": eccodes, "ecmwf": parent, "ecmwf.opendata": module}):
+            result = verify.provence_ecmwf()
+        self.assertEqual(result["0p25"]["status"], "failed")
+        eccodes.codes_get = old_get
+        FakeClient.messages = b"lsm\nz\nz\n"
+        with patch.dict("sys.modules", {"eccodes": eccodes, "ecmwf": parent, "ecmwf.opendata": module}):
+            result = verify.provence_ecmwf()
+        self.assertEqual(result["0p25"]["status"], "failed")
 
     def test_markdown_exposes_failures_and_unverified(self):
         report = {"generated_utc": NOW.isoformat(), "checks": {
@@ -243,6 +299,15 @@ class StepZeroTests(unittest.TestCase):
         self.assertIn("| provence_elevation | failed |", md)
         self.assertIn("| meteofrance_observations | unverified |", md)
         self.assertIn("missing key", md)
+
+    def test_summary_uses_status_not_qualifying_notes(self):
+        report = {"generated_utc": NOW.isoformat(), "checks": {
+            "provence_openmeteo": {name: {"status": "verified",
+                                         "note": "grid selection unverified"} for name in verify.REGIONS},
+        }}
+        self.assertIn("| provence_openmeteo | verified |", verify.markdown_report(report))
+        report["checks"]["provence_openmeteo"]["fr-calanques"]["status"] = "unverified"
+        self.assertIn("| provence_openmeteo | unverified |", verify.markdown_report(report))
 
 
 if __name__ == "__main__":
