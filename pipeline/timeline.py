@@ -6,7 +6,7 @@ from datetime import datetime
 from providers.base import VARS, HourlySeries
 from .timeutil import H, iso
 
-FILLABLE = ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "sw_wm2")
+FILLABLE = ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "wind_dir_deg", "gust_ms", "sw_wm2")
 
 
 def build(obs: HourlySeries | None, fc: HourlySeries | None, start: datetime, end: datetime) -> list[dict]:
@@ -20,7 +20,7 @@ def build(obs: HourlySeries | None, fc: HourlySeries | None, start: datetime, en
         o = obs.hours.get(k) if obs and obs_last and k <= obs_last else None
         f = fc.hours.get(k) if fc else None
         if o is not None and o.get("temp_c") is not None:
-            row = {"t": k, "kind": "obs_model" if obs.modelled else "obs", "fill": []}
+            row = {"t": k, "kind": "obs_model" if o.get("modelled", obs.modelled) else "obs", "fill": []}
             for v in VARS:
                 row[v] = o.get(v)
                 if row[v] is None and f is not None and f.get(v) is not None:

@@ -102,12 +102,19 @@ def cmd_fetch_forecast(args):
     horizon_end = floor_hour(now) + timedelta(hours=cfg["pipeline"]["forecast"]["horizon_hours"])
     by_chain: dict[tuple, list] = {}
     for r in cfg["regions"]:
-        by_chain.setdefault(tuple(r["providers"]["forecast"]), []).append(r)
+        resolution = r.get("forecast", {}).get("ecmwf", {}).get(
+            "resolution", cfg["pipeline"]["forecast"]["ecmwf"]["resolution"])
+        by_chain.setdefault((tuple(r["providers"]["forecast"]), resolution), []).append(r)
     any_new = False
-    for chain, regions in by_chain.items():
+    for (chain, resolution), regions in by_chain.items():
         result, errors = None, []
         for i, name in enumerate(chain):
-            prov = FORECAST[name](cfg["pipeline"])
+            pcfg = cfg["pipeline"]
+            if name == "ecmwf":
+                pcfg = {**pcfg, "forecast": {**pcfg["forecast"],
+                                             "ecmwf": {**pcfg["forecast"]["ecmwf"],
+                                                       "resolution": resolution}}}
+            prov = FORECAST[name](pcfg)
             try:
                 run, lead = prov.latest_run(horizon_end)
                 reused = _reuse_previous(regions, name, run, lead, cfg) if run else None
@@ -158,7 +165,9 @@ def _reuse_previous(regions, provider, run, lead, cfg):
         if not f or f.get("provider") != provider or f.get("run") != iso(run):
             return None
         m = f.get("meta", {})
-        if m.get("resolution") != cfg["pipeline"]["forecast"]["ecmwf"]["resolution"] or m.get("max_lead_h", 0) < lead:
+        resolution = r.get("forecast", {}).get("ecmwf", {}).get(
+            "resolution", cfg["pipeline"]["forecast"]["ecmwf"]["resolution"])
+        if m.get("resolution") != resolution or m.get("max_lead_h", 0) < lead:
             return None
         out[r["id"]] = HourlySeries.from_dict(f)
     return out
@@ -168,7 +177,39 @@ def _fetch_obs(region, cfg, state, lookback_h, chain=None):
     now = utcnow()
     end = floor_hour(now)
     start = end - timedelta(hours=lookback_h)
-    for i, name in enumerate(chain or region["providers"]["observation"]):
+    providers = chain or region["providers"]["observation"]
+    if region["country"] == "FR":
+        merged, sources, provider_meta = {}, {}, []
+        for name in providers:
+            try:
+                s = OBSERVATION[name](cfg["pipeline"]).fetch(region, start, end)
+                provider_meta.append({"name": name, "meta": s.meta})
+                for key, values in s.hours.items():
+                    target = merged.setdefault(key, {})
+                    for var in ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "wind_dir_deg",
+                                "gust_ms", "cloud_pct", "sw_wm2"):
+                        if target.get(var) is None and values.get(var) is not None:
+                            target[var] = values[var]
+                            sources.setdefault(var, s.sources.get(var, s.label))
+                    if values.get("modelled"):
+                        target["modelled"] = True
+                if name == "openmeteo_past":
+                    break
+            except Exception as e:
+                print(f"::warning::[FALLBACK] observation provider {name} failed for {region['id']}: {e}")
+                _warn(state, region["id"], f"observations: {name}: {e}")
+        last = max((key for key, row in merged.items() if row.get("temp_c") is not None), default=None)
+        if last is None:
+            return None
+        return HourlySeries(kind="observation", provider="+".join(
+            item["name"] for item in provider_meta), label="; ".join(
+                item["meta"].get("label", item["name"]) for item in provider_meta),
+            hours=merged, sources=sources,
+            modelled=bool(merged) and all(row.get("modelled", False) for row in merged.values()),
+            meta={"station": None, "last_complete_hour": last,
+                  "provisional": any(item["meta"].get("provisional") for item in provider_meta),
+                  "providers": provider_meta})
+    for i, name in enumerate(providers):
         try:
             s = OBSERVATION[name](cfg["pipeline"]).fetch(region, start, end)
             s.meta["fallback"] = i > 0
@@ -213,6 +254,22 @@ def cmd_site(args):
         "regions": [{"id": r["id"], "name": r["name"], "timezone": r["timezone"]} for r in cfg["regions"]],
         "modes": list(cfg["scoring"]["modes"]),
         "temp_bands": {m: v["temp_ideal_c"] for m, v in cfg["scoring"]["modes"].items()},
+        "attributions": [
+            "ECMWF open data, © ECMWF, CC BY 4.0",
+            *(
+                ["IRM/KMI open data, CC BY 4.0"]
+                if any("irm_aws" in r["providers"]["observation"] for r in cfg["regions"]) else []
+            ),
+            *(
+                ["Météo-France open data, Licence Ouverte 2.0"]
+                if any(r["country"] == "FR" for r in cfg["regions"]) else []
+            ),
+            *(
+                ["Open-Meteo, CC BY 4.0"]
+                if any("openmeteo" in r["providers"]["forecast"]
+                       or "openmeteo_past" in r["providers"]["observation"] for r in cfg["regions"]) else []
+            ),
+        ],
     }
     _write(DIST / "site-config.json", site_cfg, compact=False)
     log.info("site assembled in %s", DIST)
@@ -315,7 +372,7 @@ def cmd_history(args):
         if not d:
             continue
         n_obs = history.append_observed(HISTORY, r["id"], history.observed_rows(d)) \
-            if d["meta"].get("observation_provider") == "irm_aws" else 0
+            if d["meta"].get("observation_provider") else 0
         n_fc = 0
         if state.get("new_run") and d["meta"].get("forecast_provider") == "ecmwf" and not d["meta"].get("forecast_reused"):
             n_fc = history.append_forecast(HISTORY, r["id"], history.forecast_rows(d))
@@ -323,8 +380,7 @@ def cmd_history(args):
 
 
 def cmd_daily_history(args):
-    """Quiet daily run: IRM observations only (a few hundred KB), no forecast download,
-    no fallback, no deploy. Writes observed conditions + observed scores for the last 24 h."""
+    """Quiet daily run: observations only, history only, no forecast download or deploy."""
     cfg = _cfg()
     if not cfg["pipeline"]["history"]["enabled"]:
         log.info("history disabled in config; nothing to do")
@@ -335,11 +391,7 @@ def cmd_daily_history(args):
     since = iso(floor_hour(now) - timedelta(hours=24))
     failed = 0
     for r in cfg["regions"]:
-        primary = r["providers"]["observation"][:1]
-        if primary != ["irm_aws"]:
-            log.info("%s: primary observation provider is %s; daily history only uses real stations", r["id"], primary)
-            continue
-        s = _fetch_obs(r, cfg, state, lookback, chain=primary)
+        s = _fetch_obs(r, cfg, state, lookback)
         if s is None:
             failed += 1
             continue

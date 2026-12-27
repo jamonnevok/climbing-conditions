@@ -15,7 +15,8 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from datetime import datetime
 
-VARS = ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "cloud_pct", "sw_wm2")
+VARS = ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "wind_dir_deg", "gust_ms",
+        "cloud_pct", "sw_wm2")
 
 
 @dataclass

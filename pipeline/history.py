@@ -9,10 +9,10 @@ from __future__ import annotations
 import csv
 from pathlib import Path
 
-OBS_COLS = ["t", "provider", "station", "temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "sw_wm2",
-            "wet_mm", "score_comfort", "score_performance", "fill"]
+OBS_COLS = ["t", "provider", "station", "temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "wind_dir_deg",
+            "gust_ms", "sw_wm2", "wet_mm", "score_comfort", "score_performance", "fill"]
 FC_COLS = ["run", "t", "lead_h", "provider", "temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "cloud_pct",
-           "sw_wm2", "wet_mm", "score_comfort", "score_performance"]
+           "wind_dir_deg", "gust_ms", "sw_wm2", "wet_mm", "score_comfort", "score_performance"]
 
 
 def _append(path: Path, cols: list[str], rows: list[dict], key) -> int:
@@ -46,7 +46,8 @@ def observed_rows(out: dict, since: str | None = None) -> list[dict]:
         if not h["kind"][i].startswith("obs") or (since and t < since) or h["wet_mm"][i] is None:
             continue
         rows.append({"t": t, "provider": m["observation_provider"], "station": st.get("code", ""),
-                     **{k: h[k][i] for k in ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "sw_wm2", "wet_mm")},
+                     **{k: h[k][i] for k in ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms",
+                                              "wind_dir_deg", "gust_ms", "sw_wm2", "wet_mm")},
                      "score_comfort": h["score"]["comfort"][i], "score_performance": h["score"]["performance"][i],
                      "fill": "|".join(h["fill"][i])})
     return rows
@@ -63,7 +64,7 @@ def forecast_rows(out: dict) -> list[dict]:
         lead = int((parse(t) - parse(run)).total_seconds() // 3600) if run else ""
         rows.append({"run": run, "t": t, "lead_h": lead, "provider": m["forecast_provider"],
                      **{k: h[k][i] for k in ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "cloud_pct",
-                                             "sw_wm2", "wet_mm")},
+                                             "wind_dir_deg", "gust_ms", "sw_wm2", "wet_mm")},
                      "score_comfort": h["score"]["comfort"][i], "score_performance": h["score"]["performance"][i]})
     return rows
 

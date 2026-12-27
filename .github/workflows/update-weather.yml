@@ -43,7 +43,9 @@ jobs:
       - name: Fetch forecast (ECMWF, fallback Open-Meteo)
         run: python -m pipeline fetch-forecast
 
-      - name: Fetch observations (IRM/KMI, fallback Open-Meteo)
+      - name: Fetch observations (IRM/KMI and Météo-France, fallbacks)
+        env:
+          METEOFRANCE_API_KEY: ${{ secrets.METEOFRANCE_API_KEY }}
         run: python -m pipeline fetch-observations
 
       - name: Build static frontend

@@ -1,7 +1,7 @@
 {
   "app": {
     "title": "Climbing Conditions",
-    "subtitle": "Bouldering conditions from ECMWF forecasts and IRM/KMI observations",
+    "subtitle": "Bouldering conditions from ECMWF forecasts and regional weather observations",
     "region": "Region",
     "mode": "Mode",
     "comfort": "Comfort",
@@ -55,6 +55,8 @@
     "humidity": "Humidity",
     "precipitation": "Precipitation",
     "wind": "Wind",
+    "wind_direction": "Wind direction",
+    "gust": "Wind gust",
     "cloud": "Cloud cover",
     "radiation": "Solar radiation"
   },

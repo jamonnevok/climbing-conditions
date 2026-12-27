@@ -21,7 +21,7 @@ from .http import get
 
 URL = "https://api.open-meteo.com/v1/forecast"
 HOURLY = ["temperature_2m", "dew_point_2m", "relative_humidity_2m", "precipitation",
-          "wind_speed_10m", "cloud_cover", "shortwave_radiation"]
+          "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m", "cloud_cover", "shortwave_radiation"]
 
 
 def parse_response(j: dict, start: datetime, end: datetime) -> dict[str, dict]:
@@ -33,7 +33,7 @@ def parse_response(j: dict, start: datetime, end: datetime) -> dict[str, dict]:
 
         def val(name, t):
             i = idx.get(t)
-            return None if i is None else h[name][i]
+            return None if i is None or name not in h else h[name][i]
 
         rows = {}
         t = start
@@ -50,6 +50,8 @@ def parse_response(j: dict, start: datetime, end: datetime) -> dict[str, dict]:
                 "precip_mm": val("precipitation", t1),
                 "sw_wm2": val("shortwave_radiation", t1),
                 "wind_ms": mid("wind_speed_10m"),
+                "wind_dir_deg": mid("wind_direction_10m"),
+                "gust_ms": mid("wind_gusts_10m"),
                 "cloud_pct": mid("cloud_cover"),
                 "interp": False,
             }
@@ -86,9 +88,12 @@ class OpenMeteoForecast(ForecastProvider):
             j = _request(self.cfg, r, forecast_days=6)
             first = parse(j["hourly"]["time"][0])
             rows = parse_response(j, first, horizon_end)
-            src = {v: self.label for v in ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "cloud_pct", "sw_wm2")}
+            _correct_altitude(rows, r, j.get("elevation"))
+            src = {v: self.label for v in ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms",
+                                             "wind_dir_deg", "gust_ms", "cloud_pct", "sw_wm2")}
             out[r["id"]] = HourlySeries(kind="forecast", provider=self.name, label=self.label, hours=rows,
-                                        run=None, sources=src, meta={"run_note": "model run not exposed by Open-Meteo"})
+                                        run=None, sources=src, meta={"run_note": "model run not exposed by Open-Meteo",
+                                                                    "elevation_m": j.get("elevation")})
         return out
 
 
@@ -100,8 +105,30 @@ class OpenMeteoPast(ObservationProvider):
         days = max(1, int((end - start) / timedelta(days=1)) + 1)
         j = _request(self.cfg, region, past_days=days, forecast_days=1)  # past_days: UNVERIFIED
         rows = parse_response(j, start, end)
+        _correct_altitude(rows, region, j.get("elevation"))
+        for row in rows.values():
+            row["modelled"] = True
         label = f"Open-Meteo past hours (modelled, {self.cfg['forecast']['openmeteo']['model']})"
-        src = {v: label for v in ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "cloud_pct", "sw_wm2")}
+        src = {v: label for v in ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms",
+                                   "wind_dir_deg", "gust_ms", "cloud_pct", "sw_wm2")}
         last = max(rows) if rows else None
         return HourlySeries(kind="observation", provider=self.name, label=label, hours=rows, sources=src,
                             modelled=True, meta={"station": None, "last_complete_hour": last, "provisional": False})
+
+
+def _correct_altitude(rows, region, returned_elevation):
+    target = region.get("forecast", {}).get("target_altitude_m")
+    if target is None or returned_elevation is None:
+        return
+    delta_km = (target - float(returned_elevation)) / 1000.0
+    t_rate = region.get("forecast", {}).get("temperature_lapse_c_per_km", 6.5)
+    td_rate = region.get("forecast", {}).get("dewpoint_lapse_c_per_km", 2.0)
+    from pipeline.physics import rh_from_dewpoint
+    for row in rows.values():
+        if row.get("temp_c") is not None:
+            row["temp_c"] += t_rate * delta_km
+        if row.get("dewpoint_c") is not None:
+            row["dewpoint_c"] += td_rate * delta_km
+        if row.get("temp_c") is not None and row.get("dewpoint_c") is not None:
+            row["dewpoint_c"] = min(row["temp_c"], row["dewpoint_c"])
+            row["rh"] = rh_from_dewpoint(row["temp_c"], row["dewpoint_c"])

@@ -1,11 +1,11 @@
-# Quiet daily run for calibration/back-testing: IRM observations only (a few hundred KB),
-# no forecast download, no fallback, NO deploy. Disable with history.enabled: false
+# Quiet run for calibration/back-testing: observations only, no forecast download,
+# NO deploy. Disable with history.enabled: false
 # in config/pipeline.yaml, or disable this workflow in the Actions tab.
 name: daily-history
 
 on:
   schedule:
-    - cron: "17 5 * * *"       # 05:17 UTC, off the busy top of the hour
+    - cron: "17 5,11,17,23 * * *" # Every 6 hours, off the busy top of the hour
   workflow_dispatch:
 
 permissions:
@@ -32,6 +32,8 @@ jobs:
         run: pip install "requests>=2.31" "PyYAML>=6.0"
 
       - name: Fetch observations and append history
+        env:
+          METEOFRANCE_API_KEY: ${{ secrets.METEOFRANCE_API_KEY }}
         run: python -m pipeline daily-history
 
       - name: Commit history (only if something changed)

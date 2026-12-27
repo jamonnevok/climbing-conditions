@@ -23,7 +23,7 @@
     if (s == null) s = path.split(".").reduce((o, k) => (o || {})[k], state.i18n.en) ?? path;
     return params ? s.replace(/\{(\w+)\}/g, (_, k) => params[k] ?? "") : s;
   };
-  const tz = () => state.data?.region?.timezone || "Europe/Brussels";
+  const tz = () => state.data?.region?.timezone || "UTC";
   const fmt = (iso, opts) => new Intl.DateTimeFormat(state.lang === "fr" ? "fr-BE" : "en-GB",
     { timeZone: tz(), ...opts }).format(new Date(iso));
   const fmtTime = (iso) => fmt(iso, { hour: "2-digit", minute: "2-digit" });
@@ -59,6 +59,7 @@
     sel.innerHTML = (state.site?.regions || []).map((r) =>
       `<option value="${esc(r.id)}"${r.id === state.region ? " selected" : ""}>${esc(r.name[state.lang] || r.name.en)}</option>`).join("");
     $("#refresh").hidden = !LS.get("token", "");
+    $("#attribution").textContent = (state.site?.attributions || []).join(" · ");
   }
 
   function render() {
@@ -163,6 +164,7 @@
       const v = (k, u, n = 1) => h[k][i] == null ? "–" : `${(+h[k][i]).toFixed(n)}${u}`;
       $("#hourDetail").textContent = `${fmtFull(h.t[i])} (${h.kind[i] === "fc" ? t("app.forecast") : t("app.observed")}) · `
         + `${h.score[mode][i] ?? "–"}/10 · ${v("temp_c", "°C")} · ${v("rh", "%", 0)} · ${v("wind_ms", " m/s")} · `
+        + `${v("wind_dir_deg", "°")} · ${v("gust_ms", " m/s")} · `
         + `${v("precip_mm", " mm", 1)} · ${t("drivers.wetness")}: ${v("wet_mm", " mm", 2)} · ${driversText(h.drivers[mode][i])}`;
     };
   }
@@ -182,10 +184,10 @@
     $("#meta").innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")
       + (notes.length ? `<dt></dt><dd class="muted small">${notes.map(esc).join("<br>")}</dd>` : "");
     const names = { temp_c: "temperature", dewpoint_c: "dewpoint", rh: "humidity", precip_mm: "precipitation",
-                    wind_ms: "wind", cloud_pct: "cloud", sw_wm2: "radiation" };
+                    wind_ms: "wind", wind_dir_deg: "wind_direction", gust_ms: "gust", cloud_pct: "cloud",
+                    sw_wm2: "radiation" };
     $("#sources").innerHTML = `<tr><th></th><th>${esc(t("app.observed"))}</th><th>${esc(t("app.forecast"))}</th></tr>`
       + Object.entries(m.sources).map(([k, s]) => `<tr><td>${esc(t("vars." + names[k]))}</td><td>${esc(s.observed || "–")}</td><td>${esc(s.forecast || "–")}</td></tr>`).join("");
-    $("#omAttr").hidden = !JSON.stringify(m.sources).includes("Open-Meteo");
   }
 
   // ---------- data loading ----------

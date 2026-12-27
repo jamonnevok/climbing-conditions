@@ -1,7 +1,7 @@
 {
   "app": {
     "title": "Conditions d'escalade",
-    "subtitle": "Conditions de bloc d'après les prévisions ECMWF et les observations IRM",
+    "subtitle": "Conditions de bloc d'après les prévisions ECMWF et les observations météo régionales",
     "region": "Région",
     "mode": "Mode",
     "comfort": "Confort",
@@ -55,6 +55,8 @@
     "humidity": "Humidité",
     "precipitation": "Précipitations",
     "wind": "Vent",
+    "wind_direction": "Direction du vent",
+    "gust": "Rafales",
     "cloud": "Nébulosité",
     "radiation": "Rayonnement solaire"
   },
