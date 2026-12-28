@@ -162,3 +162,22 @@ def test_daily_window_stays_before_sunset_and_night_wetness_simulates():
     night_idx = out["hourly"]["t"].index(night)
     assert out["hourly"]["climbing"][night_idx] is False
     assert out["hourly"]["wet_mm"][night_idx] > out["hourly"]["wet_mm"][night_idx - 1]
+
+
+def test_mistral_tips_ignore_night_and_report_forecast_provenance():
+    region = config.load_regions()[1]
+    now = datetime(2026, 11, 12, 0, tzinfo=timezone.utc)
+    fc = series("forecast", now, 48, temp=9, td=3, precip=0, sw=0)
+    for row in fc.hours.values():
+        row.update(wind_dir_deg=180, gust_ms=2, wind_ms=2)
+    night = iso(datetime(2026, 11, 12, 1, tzinfo=timezone.utc))
+    fc.hours[night].update(wind_dir_deg=300, gust_ms=12)
+    cfg = {"regions": config.load_regions(), "scoring": config.load_scoring(),
+           "pipeline": config.load_pipeline(), "tips": config.load_tips()}
+    out = process_region(region, fc, None, cfg, now)
+    assert out["hourly"]["mistral_source"][out["hourly"]["t"].index(night)] == "forecast"
+    assert not any(tip["key"].startswith("mistral") for tip in out["days"]["climbing"][0]["tips"])
+    noon = iso(datetime(2026, 11, 12, 12, tzinfo=timezone.utc))
+    fc.hours[noon].update(wind_dir_deg=300, gust_ms=12)
+    out = process_region(region, fc, None, cfg, now)
+    assert any(tip["key"].startswith("mistral") for tip in out["days"]["climbing"][0]["tips"])

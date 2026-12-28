@@ -159,6 +159,17 @@ def _process_region(region, fc, obs, cfg, now, extra_meta):
     for v in VARS:
         hourly[v] = [_r(r[v], 2 if v == "precip_mm" else 1) for r in rows]
     hourly["mistral"] = [bool(r.get("mistral")) for r in rows]
+    regime = (region.get("wind_regimes") or {}).get("mistral", {})
+    wind_var = "gust_ms" if regime.get("use_gusts") else "wind_ms"
+    def mistral_source(row):
+        if not row.get("mistral"):
+            return None
+        if row["kind"] == "fc" or (row["kind"] == "obs_model" and not row.get("modelled_vars")):
+            return "forecast"
+        forecast_vars = set(row.get("fill", ())) | set(row.get("modelled_vars", ()))
+        forecast_count = sum(var in forecast_vars for var in ("wind_dir_deg", wind_var))
+        return ("observed", "mixed", "forecast")[forecast_count]
+    hourly["mistral_source"] = [mistral_source(r) for r in rows]
     hourly["wet_mm"] = [_r(r.get("wet_mm"), 2) for r in rows]
     hourly["score"] = {m: [r["score"][m] for r in rows] for m in scfg["modes"]}
     hourly["drivers"] = {m: [r["drivers"][m] for r in rows] for m in scfg["modes"]}

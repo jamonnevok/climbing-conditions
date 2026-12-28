@@ -38,7 +38,12 @@ _last_dpobs_request = None
 
 
 def _features(payload):
-    features = payload.get("features", []) if isinstance(payload, dict) else []
+    if isinstance(payload, list):
+        features = payload
+    elif isinstance(payload, dict) and payload.get("type") == "Feature":
+        features = [payload]
+    else:
+        features = payload.get("features", []) if isinstance(payload, dict) else []
     return [dict(feature.get("properties") or {}) for feature in features
             if isinstance(feature, dict) and isinstance(feature.get("properties"), dict)]
 
@@ -123,17 +128,18 @@ class MeteoFranceObs(ObservationProvider):
         station_ids = region["stations"]["fixed"]
         rows = {}
         used = {}
+        counts = {station: 0 for station in station_ids}
         t = live_start
         while t < end:
             # Like IRM AWS, validity timestamps label the end of the hour; a value
             # at 10:00 UTC belongs to [09:00, 10:00) in the published timeline.
             key = iso(t)
-            missing = set((needed or {}).get(key, OBSERVATION_VARS))
+            missing = set(OBSERVATION_VARS if needed is None else needed.get(key, ()))
             missing &= set(OBSERVATION_VARS)
             if not missing:
                 t += H
                 continue
-            request_time = t + H
+            request_time = (t + H).astimezone(timezone.utc)
             for station in station_ids:
                 if not missing:
                     break
@@ -144,6 +150,7 @@ class MeteoFranceObs(ObservationProvider):
                 except ObservationDownloadError as exc:
                     log.warning("[Météo-France] station %s failed: %s", station, exc)
                     continue
+                counts[station] += len(features)
                 matched = [f for f in features if _observation_time(f) == request_time]
                 if not matched:
                     continue
@@ -156,6 +163,8 @@ class MeteoFranceObs(ObservationProvider):
                         missing.discard(var)
                         used.setdefault(var, set()).add(station)
             t += H
+        for station, count in counts.items():
+            log.info("[Météo-France] station %s returned %d records", station, count)
         if not rows:
             raise ObservationDownloadError("Météo-France returned no usable hourly observations")
         for row in rows.values():
@@ -214,8 +223,9 @@ class MeteoFranceArchive(ObservationProvider):
 
     def fetch(self, region, start, end, needed=None):
         cutoff = end - timedelta(hours=LIVE_HOURS)
-        needed = needed or {iso(t): set(OBSERVATION_VARS) for t in
-                            (start + H * i for i in range(max(0, int((end - start) / H))))}
+        if needed is None:
+            needed = {iso(t): set(OBSERVATION_VARS) for t in
+                      (start + H * i for i in range(max(0, int((end - start) / H))))}
         needed = {key: set(values) & set(OBSERVATION_VARS) for key, values in needed.items()
                   if parse(key) < cutoff}
         needed = {key: values for key, values in needed.items() if values}

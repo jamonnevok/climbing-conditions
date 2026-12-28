@@ -13,13 +13,13 @@
   const state = {
     site: null, i18n: {}, data: null, index: null, selectedDay: 0,
     lang: LS.get("lang", (navigator.language || "en").toLowerCase().startsWith("fr") ? "fr" : "en"),
-    region: LS.get("region", null), updating: false,
+    region: LS.get("region", null), updating: false, setupOpen: false, updateStatus: "",
+    selectedHour: null,
   };
   const MODE = "climbing";
   const COOLDOWN_MS = 10 * 60 * 1000;
   let cooldownTimer = null;
   const STALE_HOURS = 6;
-
   // ---------- helpers ----------
   const t = (path, params) => {
     let s = path.split(".").reduce((o, k) => (o || {})[k], state.i18n[state.lang]);
@@ -32,6 +32,16 @@
   const fmtTime = (iso) => fmt(iso, { hour: "2-digit", minute: "2-digit" });
   const fmtDay = (iso) => fmt(iso, { weekday: "short", day: "numeric", month: "short" });
   const fmtFull = (iso) => iso ? fmt(iso, { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "–";
+  const localDate = (iso) => {
+    const parts = new Intl.DateTimeFormat("en-CA", { timeZone: tz(), year: "numeric", month: "2-digit", day: "2-digit" }).formatToParts(new Date(iso));
+    const get = (type) => parts.find((p) => p.type === type).value;
+    return `${get("year")}-${get("month")}-${get("day")}`;
+  };
+  const sourceText = (source) => source === "fc" || source === "forecast" ? t("app.forecast")
+    : source === "obs" || source === "observed" ? t("app.observed")
+    : source === "obs_model" || source === "modelled" ? t("app.modelled")
+    : source === "mixed" ? t("app.mixed") : source || "–";
+  const setUpdateStatus = (key) => { state.updateStatus = key; $("#updateStatus").textContent = key ? t(key) : ""; };
   const dateOnly = (d) => new Date(d + "T12:00:00Z").toISOString();
   const color = (s) => s == null ? "#9aa49f" : `hsl(${Math.round(s * 12)}, 62%, ${s >= 5 && s < 7.5 ? 42 : 40}%)`;
   const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]));
@@ -61,8 +71,9 @@
     sel.innerHTML = (state.site?.regions || []).map((r) =>
       `<option value="${esc(r.id)}"${r.id === state.region ? " selected" : ""}>${esc(r.name[state.lang] || r.name.en)}</option>`).join("");
     const hasToken = Boolean(LS.get("token", ""));
-    $("#updateSetup").hidden = hasToken;
+    $("#updateSetup").hidden = hasToken || !state.setupOpen;
     $("#forgetToken").hidden = !hasToken;
+    $("#updateStatus").textContent = state.updateStatus ? t(state.updateStatus) : "";
     const cooldown = +(LS.get("cooldownUntil", "0")) - Date.now();
     $("#refresh").disabled = state.updating || cooldown > 0;
     $("#refresh").title = cooldown > 0 ? t("app.refresh_cooldown") : "";
@@ -92,9 +103,14 @@
     const age = Date.now() - new Date(m.processed_utc).getTime();
     msgs.push(age > STALE_HOURS * 3.6e6 ? t("app.age_old", { time: fmtFull(m.processed_utc), age: ageText(age) })
                                         : t("app.age_fresh", { time: fmtFull(m.processed_utc) }));
-    if (m.forecast_fallback || m.observation_fallback || m.forecast_stale) msgs.push(t("app.fallback_used") + ".");
+    const failures = Array.isArray(m.provider_failures) ? m.provider_failures.filter((f) => f && f.failed && f.used) : [];
+    failures.forEach((f) => msgs.push(t("app.provider_failure", {
+      kind: f.kind === "forecast" ? t("app.forecast_provider") : f.kind === "observation" ? t("app.observation_provider") : f.kind,
+      failed: f.failed, used: f.used,
+    })));
+    if (!failures.length && (m.forecast_fallback || m.observation_fallback || m.forecast_stale)) msgs.push(t("app.fallback_used") + ".");
     banner.hidden = false;
-    banner.classList.toggle("ok", age <= STALE_HOURS * 3.6e6);
+    banner.classList.toggle("ok", age <= STALE_HOURS * 3.6e6 && !failures.length && !m.forecast_fallback && !m.observation_fallback && !m.forecast_stale);
     banner.textContent = msgs.join(" ");
 
     const mode = MODE;
@@ -132,6 +148,7 @@
         <div class="dname">${esc(i === 0 ? t("app.today") : fmtDay(dateOnly(x.date)))}</div>
         <div class="dscore" style="color:${color(x.score)}">${x.score ?? "–"}</div>
         <div class="dwin">${x.best_window ? esc(fmtTime(x.best_window.start) + "–" + fmtTime(x.best_window.end) + " · " + x.best_window.score) : esc(t("app.no_window"))}</div>
+        ${(d.hourly.mistral || []).some((v, j) => v && localDate(d.hourly.t[j]) === x.date) ? `<div class="ddrv mistral-day">${esc(t("app.mistral"))}</div>` : ""}
         <div class="ddrv">${esc(`${t("app.sunrise")} ${x.sunrise ? fmtTime(x.sunrise) : "–"} · ${t("app.sunset")} ${x.sunset ? fmtTime(x.sunset) : "–"}`)}</div>
         <div class="ddrv">${esc((x.drivers || []).map((k) => t("drivers." + k)).join(", "))}</div>
       </button>`).join("");
@@ -152,6 +169,19 @@
 
   function renderChart(d, mode) {
     const h = d.hourly, svg = $("#chart");
+    const days = d.days[mode] || [];
+    const dayAt = (time) => days.find((day) => day.date === localDate(time));
+    const isDaylight = (i) => {
+      const day = dayAt(h.t[i]);
+      return day?.sunrise && day?.sunset
+        ? new Date(h.t[i]) >= new Date(day.sunrise) && new Date(h.t[i]) < new Date(day.sunset)
+        : Boolean(h.climbing[i]);
+    };
+    const isBest = (i) => {
+      const window = dayAt(h.t[i])?.best_window;
+      const time = new Date(h.t[i]).getTime();
+      return window && time >= new Date(window.start).getTime() && time < new Date(window.end).getTime();
+    };
     const nowIso = d.now[mode]?.t;
     const startIdx = Math.max(0, h.t.findIndex((x) => x >= nowIso) - 24);
     const idx = [...h.t.keys()].slice(startIdx);
@@ -168,26 +198,34 @@
         out += `<line x1="${x - 1}" x2="${x - 1}" y1="0" y2="${top + H}" stroke="currentColor" opacity=".25"/>`;
         out += `<text x="${x + 2}" y="10" font-size="9" fill="currentColor" opacity=".7">${esc(fmtDay(local.toISOString()))}</text>`;
       }
-      if (s != null) {
-        const bh = Math.max(2, (s / 10) * H), op = h.kind[i] === "fc" ? 0.55 : 1;
-        const climbing = h.climbing[i];
-        out += `<rect data-i="${i}" x="${x}" y="${top + H - bh}" width="${bw}" height="${bh}" rx="1.5" fill="${climbing ? color(s) : "#9aa49f"}" opacity="${climbing ? op : 0.25}"><title>${esc(fmtFull(h.t[i]))}: ${s}</title></rect>`;
-      } else {
-        out += `<rect data-i="${i}" x="${x}" y="${top + H - 2}" width="${bw}" height="2" fill="#9aa49f" opacity=".5"/>`;
-      }
+      const daylight = isDaylight(i);
+      const bh = daylight && s != null ? (s / 10) * H : 3;
+      const op = daylight && s != null ? (h.kind[i] === "fc" ? 0.55 : 1) : 0.5;
+      const title = `${fmtFull(h.t[i])}: ${daylight ? (s ?? "–") : t("app.night")}`;
+      out += `<rect data-i="${i}" x="${x}" y="${top + H - bh}" width="${bw}" height="${bh}" rx="1.5" fill="${daylight && s != null ? color(s) : "#9aa49f"}" fill-opacity="${op}"${isBest(i) ? ' stroke="currentColor" stroke-width="1.5"' : ""}><title>${esc(title)}</title></rect>`;
+      if (h.mistral?.[i]) out += `<circle cx="${x + bw / 2}" cy="${top + H - bh - 4}" r="2" fill="currentColor" pointer-events="none"/>`;
       if ((h.precip_mm[i] || 0) >= 0.1) out += `<circle cx="${x + bw / 2}" cy="${top + H + 8}" r="${Math.min(3.5, 1.2 + h.precip_mm[i])}" fill="#3b82c4"/>`;
       if (h.t[i] === nowIso) out += `<line x1="${x}" x2="${x}" y1="0" y2="${top + H}" stroke="currentColor" stroke-dasharray="3 3" opacity=".8"/>`;
     });
     svg.innerHTML = out;
-    svg.onclick = svg.onmousemove = (e) => {
-      const i = e.target?.dataset?.i;
+    const showDetail = (i) => {
       if (i == null) return;
       const v = (k, u, n = 1) => h[k][i] == null ? "–" : `${(+h[k][i]).toFixed(n)}${u}`;
-      $("#hourDetail").textContent = `${fmtFull(h.t[i])} (${h.kind[i] === "fc" ? t("app.forecast") : t("app.observed")}) · `
-        + `${h.score[mode][i] ?? "–"}/10 · ${v("temp_c", "°C")} · ${v("rh", "%", 0)} · ${v("wind_ms", " m/s")} · `
+      const score = isDaylight(i) ? `${h.score[mode][i] ?? "–"}/10` : t("app.night");
+      const mistral = h.mistral?.[i] ? ` · ${t("app.mistral")} (${t("app.mistral_source")}: ${sourceText(h.mistral_source?.[i])})` : "";
+      $("#hourDetail").textContent = `${fmtFull(h.t[i])} (${sourceText(h.kind[i])}) · `
+        + `${score}${mistral} · ${v("temp_c", "°C")} · ${v("rh", "%", 0)} · ${v("wind_ms", " m/s")} · `
         + `${v("wind_dir_deg", "°")} · ${v("gust_ms", " m/s")} · `
         + `${v("precip_mm", " mm", 1)} · ${t("drivers.wetness")}: ${v("wet_mm", " mm", 2)} · ${driversText(h.drivers[mode][i])}`;
     };
+    svg.onclick = svg.onmousemove = (e) => {
+      const i = e.target?.dataset?.i;
+      if (i == null) return;
+      state.selectedHour = +i;
+      showDetail(state.selectedHour);
+    };
+    if (state.selectedHour != null && state.selectedHour < h.t.length) showDetail(state.selectedHour);
+    else $("#hourDetail").textContent = "";
   }
 
   function renderMeta(d) {
@@ -215,6 +253,7 @@
   async function loadRegion() {
     const entry = (state.index?.regions || []).find((r) => r.id === state.region);
     state.data = null;
+    state.selectedHour = null;
     if (entry?.available) {
       try { state.data = await getJSON(`data/${state.region}/latest.json`); } catch (e) { console.error(e); }
     }
@@ -283,31 +322,31 @@
           }
         }
         if (!run) {
-          $("#updateStatus").textContent = t("app.refresh_queued");
+          setUpdateStatus("app.refresh_queued");
           continue;
         }
         if (run.status !== "completed") {
-          $("#updateStatus").textContent = t(run.status === "queued" || run.status === "waiting"
+          setUpdateStatus(run.status === "queued" || run.status === "waiting"
             ? "app.refresh_queued" : "app.refresh_running");
           continue;
         }
         if (run.conclusion !== "success") {
-          $("#updateStatus").textContent = t("app.refresh_failed");
+          setUpdateStatus("app.refresh_failed");
           break;
         }
         const index = await getJSON("data/index.json");
         if (index.processed_utc !== before) {
           state.index = index;
           await loadRegion();
-          $("#updateStatus").textContent = t("app.refresh_done");
+          setUpdateStatus("app.refresh_done");
           break;
         }
-        $("#updateStatus").textContent = t("app.refresh_running");
+        setUpdateStatus("app.refresh_running");
       }
     } catch (error) {
       const key = error.message === "invalid_token" ? "app.refresh_invalid_token"
         : error.message === "rate_limit" ? "app.refresh_rate_limit" : "app.refresh_failed";
-      $("#updateStatus").textContent = t(key);
+      setUpdateStatus(key);
     } finally {
       state.updating = false;
       LS.set("updateRunId", "");
@@ -318,14 +357,19 @@
 
   async function refresh() {
     const token = LS.get("token", ""), repo = repoName();
-    if (!token || !repo) {
-      $("#updateSetup").hidden = false;
-      $("#updateStatus").textContent = t("app.refresh_missing_token");
+    if (!token) {
+      state.setupOpen = true;
+      applyStatic();
+      setUpdateStatus("app.refresh_missing_token");
+      return;
+    }
+    if (!repo) {
+      setUpdateStatus("app.refresh_dispatch_failed");
       return;
     }
     const cooldown = +LS.get("cooldownUntil", "0");
     if (Date.now() < cooldown) {
-      $("#updateStatus").textContent = t("app.refresh_cooldown");
+      setUpdateStatus("app.refresh_cooldown");
       return;
     }
     const before = state.index?.processed_utc || "";
@@ -338,14 +382,14 @@
       LS.set("cooldownUntil", String(Date.now() + COOLDOWN_MS));
       LS.set("updateBefore", before);
       LS.set("updateRunId", "");
-      $("#updateStatus").textContent = t("app.refresh_queued");
+      setUpdateStatus("app.refresh_queued");
       await monitorUpdate("", before);
     } catch (error) {
       state.updating = false;
       applyStatic();
       const key = error.message === "invalid_token" ? "app.refresh_invalid_token"
         : error.message === "rate_limit" ? "app.refresh_rate_limit" : "app.refresh_dispatch_failed";
-      $("#updateStatus").textContent = t(key);
+      setUpdateStatus(key);
     }
   }
 
@@ -358,10 +402,12 @@
       if (value) {
         LS.set("token", value);
         $("#tokenInput").value = "";
+        state.setupOpen = false;
+        setUpdateStatus("");
       }
       render();
     });
-    $("#forgetToken").addEventListener("click", () => { LS.set("token", ""); $("#updateStatus").textContent = ""; render(); });
+    $("#forgetToken").addEventListener("click", () => { LS.set("token", ""); state.setupOpen = false; setUpdateStatus(""); render(); });
   }
 
   init().catch((e) => {

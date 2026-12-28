@@ -224,6 +224,82 @@ def test_full_update_then_reuse_same_run(sandbox):
     assert sum(1 for _ in open(fc_files[0])) == n_fc
 
 
+def test_same_ecmwf_run_is_reused_even_if_requested_lead_grows(sandbox, monkeypatch):
+    FakeFc.calls = 0
+    assert run("update") == 0
+
+    class LongerLead(FakeFc):
+        def latest_run(self, horizon_end):
+            run_time, _ = super().latest_run(horizon_end)
+            return run_time, 150
+
+    monkeypatch.setitem(cli.FORECAST, "ecmwf", LongerLead)
+    assert run("fetch-previous") == 0
+    assert run("fetch-forecast") == 0
+    assert FakeFc.calls == 1
+    for region in CFG["regions"]:
+        forecast = json.loads((sandbox / f"work/inputs/{region['id']}/forecast.json").read_text())
+        assert forecast["meta"]["reused"]
+
+
+def test_forecast_fallback_names_failed_and_used_provider(sandbox, monkeypatch):
+    class FallbackFc(FakeFc):
+        def fetch(self, regions, run, max_lead, horizon_end):
+            result = super().fetch(regions, run, max_lead, horizon_end)
+            for value in result.values():
+                value.provider = "openmeteo"
+            return result
+
+    monkeypatch.setitem(cli.FORECAST, "ecmwf", BrokenFc)
+    monkeypatch.setitem(cli.FORECAST, "openmeteo", FallbackFc)
+    assert run("update") == 0
+    for region in CFG["regions"]:
+        data = json.loads((sandbox / f"dist/data/{region['id']}/latest.json").read_text())
+        assert {"kind": "forecast", "failed": "ecmwf", "used": "openmeteo"} in data["meta"]["provider_failures"]
+
+
+def test_summary_lists_forecast_action_regions_and_stage_duration(sandbox, monkeypatch):
+    summary = sandbox / "summary"
+    monkeypatch.setenv("GITHUB_STEP_SUMMARY", str(summary))
+    assert run("update") == 0
+    assert run("fetch-previous") == 0
+    assert run("fetch-forecast") == 0
+    contents = summary.read_text()
+    assert "### fetch-forecast" in contents
+    assert all(region["id"] in contents for region in CFG["regions"])
+    assert "reused, 0 ECMWF bytes" in contents
+
+
+def test_france_checks_archive_when_live_hours_already_complete(tmp_path, monkeypatch):
+    from providers.meteo_france import OBSERVATION_VARS
+    end = floor_hour(NOW)
+    fr = CFG["regions"][1]
+    live = series("observation", end - timedelta(hours=24), 24, provider="meteofrance_obs")
+    previous = tmp_path / "work/previous" / fr["id"] / "inputs.json"
+    cli._write(previous, {"observation": live.to_dict()})
+    monkeypatch.setattr(cli, "WORK", tmp_path / "work")
+    monkeypatch.setattr(cli, "HISTORY", tmp_path / "history")
+    monkeypatch.setattr(cli, "utcnow", lambda: NOW)
+    calls = []
+
+    class Archive:
+        def __init__(self, _cfg):
+            pass
+
+        def fetch(self, region, start, end, needed=None):
+            calls.append(needed)
+            return series("observation", start, 1, provider="meteofrance_archive")
+
+    for row in live.hours.values():
+        for var in OBSERVATION_VARS:
+            row.setdefault(var, 1.0)
+    cli._write(previous, {"observation": live.to_dict()})
+    monkeypatch.setitem(cli.OBSERVATION, "meteofrance_archive", Archive)
+    cli._fetch_obs(fr, {"pipeline": CFG["pipeline"]}, {}, 72,
+                   ["meteofrance_obs", "meteofrance_archive"])
+    assert calls and all(key < iso(end - timedelta(hours=24)) for key in calls[0])
+
+
 def test_forecast_outage_falls_back_to_previous_and_flags_it(sandbox, monkeypatch):
     assert run("update") == 0
     monkeypatch.setitem(cli.FORECAST, "ecmwf", BrokenFc)

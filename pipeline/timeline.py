@@ -20,7 +20,9 @@ def build(obs: HourlySeries | None, fc: HourlySeries | None, start: datetime, en
         o = obs.hours.get(k) if obs and obs_last and k <= obs_last else None
         f = fc.hours.get(k) if fc else None
         if o is not None and o.get("temp_c") is not None:
-            row = {"t": k, "kind": "obs_model" if o.get("modelled", obs.modelled) else "obs", "fill": []}
+            modelled_vars = o.get("modelled_vars", ())
+            row = {"t": k, "kind": "obs_model" if o.get("modelled", obs.modelled) or
+                   "temp_c" in modelled_vars else "obs", "fill": [], "modelled_vars": modelled_vars}
             for v in VARS:
                 row[v] = o.get(v)
                 if row[v] is None and f is not None and f.get(v) is not None:

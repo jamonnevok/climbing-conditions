@@ -30,6 +30,12 @@ def test_geojson_features_are_unwrapped():
     ]}) == [{"t": 273.15}]
 
 
+def test_dpobs_geojson_array_from_step0_is_unwrapped():
+    assert mf._features([{"type": "Feature", "properties": {
+        "geo_id_insee": "13022003", "validity_time": "2026-12-26T14:00:00Z", "t": 288.85
+    }}]) == [{"geo_id_insee": "13022003", "validity_time": "2026-12-26T14:00:00Z", "t": 288.85}]
+
+
 def test_missing_api_key_is_an_observation_fallback(monkeypatch):
     monkeypatch.delenv("METEOFRANCE_API_KEY", raising=False)
     provider = mf.MeteoFranceObs({})
@@ -112,6 +118,28 @@ def test_dpobs_fetches_only_missing_hours_and_uses_station_fallback_for_missing_
     assert [station for station, _ in calls] == ["13022003", "13055029"]
     assert result.hours[mf.iso(start)]["temp_c"] == pytest.approx(10)
     assert result.hours[mf.iso(start)]["dewpoint_c"] == pytest.approx(5)
+
+
+def test_dpobs_skips_unlisted_hours_and_logs_station_counts(monkeypatch, caplog):
+    import logging
+    monkeypatch.setenv("METEOFRANCE_API_KEY", "fixture-key")
+    start = datetime(2026, 12, 27, 10, tzinfo=UTC)
+    calls = []
+
+    def fake_get(self, params):
+        calls.append(params)
+        return mf._features([{"type": "Feature", "properties": {
+            "validity_time": params["date"], "t": 283.15}}])
+
+    monkeypatch.setattr(mf.MeteoFranceObs, "_get", fake_get)
+    with caplog.at_level(logging.INFO):
+        result = mf.MeteoFranceObs({}).fetch(REGION, start, start + timedelta(hours=3),
+                                             needed={mf.iso(start + timedelta(hours=1)): {"temp_c"}})
+    assert len(calls) == 1
+    assert calls[0] == {"id_station": "13022003", "date": "2026-12-27T12:00:00Z", "format": "geojson"}
+    assert list(result.hours) == ["2026-12-27T11:00Z"]
+    assert "station 13022003 returned 1 records" in caplog.text
+    assert "fixture-key" not in caplog.text
 
 
 def test_archive_download_is_cached_once_per_utc_day(monkeypatch, tmp_path):
