@@ -168,6 +168,8 @@ python -m pipeline validate
 
 # 5. run the tests
 python -m pytest -q
+# Optional frontend tests (Node.js):
+node --test tests/test_frontend.cjs
 
 # 6. run the frontend locally
 python -m http.server 8000 --directory dist
@@ -231,7 +233,7 @@ Then run **update-weather** once so the new region gets data. Belgian stations a
 `config/scoring.yaml` holds the single climbing score's temperature band, component weights and moisture thresholds, plus the wind curve, rain thresholds, wetness/drying coefficients, caps, local time bounds, window lengths, and driver thresholds. Wetness continues to simulate through the night; daylight only limits scores, tips and proposed climbing windows.
 
 ### Edit tips
-`config/tips.yaml` holds the rules (conditions, priority, translation key, maximum number of tips shown). `config/i18n/en.json` and `fr.json` hold all texts. A test checks that every rule has a translation in both languages and that both files have the same keys.
+`config/tips.yaml` holds the rules (conditions, priority, translation key, maximum number of tips shown). `config/i18n/en.json` and `fr.json` hold shared texts; frontend-specific labels are in `frontend/app.js`. A test checks that every rule has a translation in both languages and that both files have the same keys.
 
 ### Other settings
 `config/pipeline.yaml`:

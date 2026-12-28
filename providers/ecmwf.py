@@ -112,7 +112,6 @@ class EcmwfProvider(ForecastProvider):
                     last_err = e
                     log.warning("[ECMWF] download attempt %d/%d failed: %r", attempt, self.retries, e)
                     if attempt < self.retries:
-                        import time
                         time.sleep(self.retry_wait * attempt)
             if last_err is not None:
                 raise ForecastDownloadError(f"ECMWF download failed for run {iso(run)}: {last_err!r}")
@@ -125,6 +124,7 @@ class EcmwfProvider(ForecastProvider):
         for r in regions:
             region_started = time.monotonic()
             out[r["id"]] = self._to_series(r, run, points[r["id"]], max_lead, size_mb)
+            out[r["id"]].meta["download_bytes"] = size_bytes
             log.info("[ECMWF] region %s processed in %.2fs", r["id"], time.monotonic() - region_started)
         log.info("[ECMWF] fetch and decode completed in %.2fs", time.monotonic() - started)
         return out

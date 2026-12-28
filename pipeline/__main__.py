@@ -65,7 +65,37 @@ def _save_state(s):
 
 def _warn(state, region_id, msg):
     log.warning(msg)
-    state["warnings"].setdefault(region_id, []).append(msg)
+    state.setdefault("warnings", {}).setdefault(region_id, []).append(msg)
+
+
+def _failure(state, region_id, kind, failed, used):
+    state.setdefault("provider_failures", {}).setdefault(region_id, []).append(
+        {"kind": kind, "failed": failed, "used": used or "none"})
+
+
+def _summary(command, elapsed):
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    with open(path, "a", encoding="utf-8") as summary:
+        summary.write(f"\n### {command} — {elapsed:.1f} s\n")
+        if command in ("fetch-forecast", "fetch-observations"):
+            filename = "forecast.json" if command == "fetch-forecast" else "observation.json"
+            for region in config.load_regions():
+                data = _read(WORK / "inputs" / region["id"] / filename)
+                if not data:
+                    summary.write(f"- {region['id']}: unavailable\n")
+                    continue
+                meta = data.get("meta", {})
+                action = ""
+                if command == "fetch-forecast":
+                    action = "reused" if meta.get("reused") else "downloaded"
+                    if meta.get("reused"):
+                        action += ", 0 ECMWF bytes"
+                    if not meta.get("reused") and meta.get("download_bytes") is not None:
+                        action += f", {meta['download_bytes']} ECMWF bytes (shared download)"
+                    action = f" ({action})"
+                summary.write(f"- {region['id']}: {data.get('provider') or 'previous observations'}{action}\n")
 
 
 # ---------------------------------------------------------------- stages --
@@ -109,7 +139,7 @@ def cmd_fetch_forecast(args):
         by_chain.setdefault((tuple(r["providers"]["forecast"]), resolution), []).append(r)
     any_new = False
     for (chain, resolution), regions in by_chain.items():
-        result, errors = None, []
+        result, errors, failed = None, [], []
         for i, name in enumerate(chain):
             pcfg = cfg["pipeline"]
             if name == "ecmwf":
@@ -133,17 +163,21 @@ def cmd_fetch_forecast(args):
                 for s in result.values():
                     s.meta["fallback"] = i > 0
                     s.meta["reused"] = not new_run
+                    s.meta.pop("stale", None)
                 any_new = any_new or new_run
                 break
             except NotImplementedError as e:
                 errors.append(f"{name}: {e}")
+                failed.append(name)
             except PipelineError as e:
                 tag = e.tag if i == 0 else "FALLBACK"
                 print(f"::warning::[{tag}] forecast provider {name} failed: {e}")
                 errors.append(f"{name}: {e}")
+                failed.append(name)
             except Exception as e:
                 print(f"::warning::[{'ECMWF' if i == 0 else 'FALLBACK'}] forecast provider {name} failed: {e!r}")
                 errors.append(f"{name}: {e!r}")
+                failed.append(name)
         for r in regions:
             if errors:
                 for e in errors:
@@ -155,10 +189,14 @@ def cmd_fetch_forecast(args):
                     s.meta["stale"] = True
                     s.meta["reused"] = True
                     _warn(state, r["id"], f"all forecast providers failed; reusing previous forecast (run {s.run})")
+                    for name in failed:
+                        _failure(state, r["id"], "forecast", name, f"previous {s.provider}")
                     _write(WORK / "inputs" / r["id"] / "forecast.json", s.to_dict())
                     continue
                 _save_state(state)
                 raise NoDataError(f"{r['id']}: no forecast from {list(chain)} and no previous forecast")
+            for name in failed:
+                _failure(state, r["id"], "forecast", name, result[r["id"]].provider)
             _write(WORK / "inputs" / r["id"] / "forecast.json", result[r["id"]].to_dict())
     state["new_run"] = any_new
     _save_state(state)
@@ -174,7 +212,7 @@ def _reuse_previous(regions, provider, run, lead, cfg):
         m = f.get("meta", {})
         resolution = r.get("forecast", {}).get("ecmwf", {}).get(
             "resolution", cfg["pipeline"]["forecast"]["ecmwf"]["resolution"])
-        if m.get("resolution") != resolution or m.get("max_lead_h", 0) < lead:
+        if m.get("resolution") != resolution:
             return None
         out[r["id"]] = HourlySeries.from_dict(f)
     return out
@@ -188,7 +226,7 @@ def _fetch_obs(region, cfg, state, lookback_h, chain=None):
     if region["country"] == "FR":
         from providers.meteo_france import OBSERVATION_VARS
 
-        merged, sources, provider_meta = _historic_fr_observations(region, start, end), {}, []
+        merged, sources, provider_meta, failed = _historic_fr_observations(region, start, end), {}, [], []
         merge_vars = (*OBSERVATION_VARS, "cloud_pct", "sw_wm2")
         for key, values in merged.items():
             for var, value in values.items():
@@ -196,7 +234,8 @@ def _fetch_obs(region, cfg, state, lookback_h, chain=None):
                     sources.setdefault(var, "Météo-France observation history")
         for name in providers:
             missing = {
-                key: {var for var in OBSERVATION_VARS if values.get(var) is None}
+                key: {var for var in OBSERVATION_VARS
+                      if values.get(var) is None or var in values.get("modelled_vars", ())}
                 for key, values in merged.items()
             }
             t = start
@@ -216,7 +255,7 @@ def _fetch_obs(region, cfg, state, lookback_h, chain=None):
                 live_start = max(start, end - timedelta(hours=24))
                 missing = {key: values for key, values in missing.items() if parse(key) >= live_start}
             if not missing:
-                break
+                continue
             try:
                 provider_started = time.monotonic()
                 provider = OBSERVATION[name](cfg["pipeline"])
@@ -230,16 +269,26 @@ def _fetch_obs(region, cfg, state, lookback_h, chain=None):
                 for key, values in s.hours.items():
                     target = merged.setdefault(key, {})
                     for var in merge_vars:
-                        if target.get(var) is None and values.get(var) is not None:
+                        modelled = values.get("modelled", s.modelled)
+                        if (target.get(var) is None or
+                                (not modelled and var in target.get("modelled_vars", ()))) and values.get(var) is not None:
                             target[var] = values[var]
+                            modelled_vars = set(target.get("modelled_vars", ()))
+                            if modelled:
+                                modelled_vars.add(var)
+                            else:
+                                modelled_vars.discard(var)
+                            target["modelled_vars"] = sorted(modelled_vars)
                             sources.setdefault(var, s.sources.get(var, s.label))
-                    if values.get("modelled"):
-                        target["modelled"] = True
                 if name == "openmeteo_past":
                     break
             except Exception as e:
                 print(f"::warning::[FALLBACK] observation provider {name} failed for {region['id']}: {e}")
                 _warn(state, region["id"], f"observations: {name}: {e}")
+                failed.append(name)
+        used = "+".join(item["name"] for item in provider_meta) or ("previous observations" if merged else None)
+        for name in failed:
+            _failure(state, region["id"], "observation", name, used)
         last = max((key for key, row in merged.items() if row.get("temp_c") is not None), default=None)
         if last is None:
             return None
@@ -247,10 +296,11 @@ def _fetch_obs(region, cfg, state, lookback_h, chain=None):
             item["name"] for item in provider_meta), label="; ".join(
                 item["meta"].get("label", item["name"]) for item in provider_meta),
             hours=merged, sources=sources,
-            modelled=bool(merged) and all(row.get("modelled", False) for row in merged.values()),
+            modelled=False,
             meta={"station": None, "last_complete_hour": last,
                   "provisional": any(item["meta"].get("provisional") for item in provider_meta),
                   "providers": provider_meta})
+    failed = []
     for i, name in enumerate(providers):
         provider_started = time.monotonic()
         try:
@@ -260,6 +310,8 @@ def _fetch_obs(region, cfg, state, lookback_h, chain=None):
             s.meta["fallback"] = i > 0
             if not s.meta.get("last_complete_hour"):
                 raise ObservationDownloadError("no usable hours returned")
+            for failed_name in failed:
+                _failure(state, region["id"], "observation", failed_name, s.provider)
             return s
         except Exception as e:
             log.info("[%s] region %s observation attempt failed after %.2fs",
@@ -267,6 +319,9 @@ def _fetch_obs(region, cfg, state, lookback_h, chain=None):
             tag = "IRM" if i == 0 else "FALLBACK"
             print(f"::warning::[{tag}] observation provider {name} failed for {region['id']}: {e}")
             _warn(state, region["id"], f"observations: {name}: {e}")
+            failed.append(name)
+    for failed_name in failed:
+        _failure(state, region["id"], "observation", failed_name, None)
     return None
 
 
@@ -281,6 +336,10 @@ def _historic_fr_observations(region, start, end):
     for key, row in observation.get("hours", {}).items():
         if iso(start) <= key < iso(end):
             merged[key] = {var: row.get(var) for var in merge_vars}
+            merged[key]["modelled_vars"] = row.get("modelled_vars", [
+                var for var in merge_vars if row.get(var) is not None
+            ] if row.get("modelled", observation.get("modelled", False)) or
+                 "openmeteo_past" in observation.get("provider", "") else [])
     month = start.strftime("%Y-%m")
     while month <= end.strftime("%Y-%m"):
         path = HISTORY / "observed" / region["id"] / f"{month}.csv"
@@ -388,6 +447,11 @@ def cmd_score(args):
                  "forecast_stale": bool(fc and fc.meta.get("stale")),
                  "observation_fallback": bool(obs and obs.meta.get("fallback")),
                  "rescored_from_previous": bool(args.from_previous)}
+        failures = state.get("provider_failures", {}).get(r["id"], [])
+        if args.from_previous:
+            failures = ((_read(src / "latest.json") or {}).get("meta", {}).get("provider_failures", []))
+        if failures:
+            extra["provider_failures"] = failures
         out = process_region(r, fc, obs, cfg, now_ref, extra)
         if args.from_previous:
             out["meta"]["rescored_utc"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -518,12 +582,15 @@ def main(argv=None):
     sub.add_parser("update")
     args = p.parse_args(argv)
     fn = globals()["cmd_" + args.cmd.replace("-", "_")]
+    started = time.monotonic()
     try:
         fn(args)
     except PipelineError as e:
         print(f"::error::[{e.tag}] {e}")
         log.error("[%s] %s", e.tag, e)
         return e.exit_code
+    finally:
+        _summary(args.cmd, time.monotonic() - started)
     return 0
 
 
