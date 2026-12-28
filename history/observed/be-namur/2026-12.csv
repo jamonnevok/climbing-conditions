@@ -633,3 +633,6 @@ t,provider,station,temp_c,dewpoint_c,rh,precip_mm,wind_ms,wind_dir_deg,gust_ms,s
 2026-12-28T07:00Z,irm_aws,6459,9.3,8.7,95.5,0,5.8,272.0,10.5,0.0,0.0,,,7.6,wind_dir_deg|gust_ms
 2026-12-28T08:00Z,irm_aws,6459,9.4,8.3,93.0,0,6.1,274.0,10.8,23.0,0.0,,,7.6,wind_dir_deg|gust_ms
 2026-12-28T09:00Z,irm_aws,6459,9.5,8.1,91.1,0,6.0,276.0,11.1,54.9,0.0,,,7.6,wind_dir_deg|gust_ms
+2026-12-28T10:00Z,irm_aws,6459,9.7,7.9,88.7,0,6.0,275.7,10.9,78.1,0.0,,,7.9,wind_dir_deg|gust_ms
+2026-12-28T11:00Z,irm_aws,6459,10.0,7.4,84.3,0,6.4,275.7,11.0,91.9,0.0,,,8.1,wind_dir_deg|gust_ms
+2026-12-28T12:00Z,irm_aws,6459,9.5,6.5,81.1,0,5.7,275.0,10.7,90.1,0.0,,,8.2,wind_dir_deg|gust_ms
