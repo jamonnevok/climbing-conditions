@@ -1,7 +1,7 @@
 /* Climbing Conditions Advisor - static frontend.
  * Reads only small precomputed JSON files (paths are RELATIVE so the site works
  * under https://<user>.github.io/<repository>/). No server, no runtime LLM.
- * Preferences (region, mode, language, optional GitHub token) stay in localStorage.
+ * Preferences (region, language, optional GitHub token) stay in localStorage.
  */
 (() => {
   "use strict";
@@ -13,8 +13,11 @@
   const state = {
     site: null, i18n: {}, data: null, index: null, selectedDay: 0,
     lang: LS.get("lang", (navigator.language || "en").toLowerCase().startsWith("fr") ? "fr" : "en"),
-    mode: LS.get("mode", "comfort"), region: LS.get("region", null),
+    region: LS.get("region", null), updating: false,
   };
+  const MODE = "climbing";
+  const COOLDOWN_MS = 10 * 60 * 1000;
+  let cooldownTimer = null;
   const STALE_HOURS = 6;
 
   // ---------- helpers ----------
@@ -53,12 +56,24 @@
     document.documentElement.lang = state.lang;
     document.title = t("app.title");
     document.querySelectorAll("[data-i18n]").forEach((el) => { el.textContent = t(el.dataset.i18n); });
-    document.querySelectorAll("[data-mode]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === state.mode)));
     document.querySelectorAll("[data-lang]").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.lang === state.lang)));
     const sel = $("#region");
     sel.innerHTML = (state.site?.regions || []).map((r) =>
       `<option value="${esc(r.id)}"${r.id === state.region ? " selected" : ""}>${esc(r.name[state.lang] || r.name.en)}</option>`).join("");
-    $("#refresh").hidden = !LS.get("token", "");
+    const hasToken = Boolean(LS.get("token", ""));
+    $("#updateSetup").hidden = hasToken;
+    $("#forgetToken").hidden = !hasToken;
+    const cooldown = +(LS.get("cooldownUntil", "0")) - Date.now();
+    $("#refresh").disabled = state.updating || cooldown > 0;
+    $("#refresh").title = cooldown > 0 ? t("app.refresh_cooldown") : "";
+    if (cooldownTimer) clearTimeout(cooldownTimer);
+    if (cooldown > 0) {
+      cooldownTimer = setTimeout(() => {
+        cooldownTimer = null;
+        $("#refresh").disabled = state.updating;
+        $("#refresh").title = "";
+      }, cooldown + 10);
+    }
     $("#attribution").textContent = (state.site?.attributions || []).join(" · ");
   }
 
@@ -71,6 +86,7 @@
       return;
     }
     const m = d.meta;
+    $("#lastUpdate").textContent = `${t("app.last_update")}: ${fmtFull(m.processed_utc)}`;
     // freshness banner: always the real timestamp of the data
     const msgs = [];
     const age = Date.now() - new Date(m.processed_utc).getTime();
@@ -81,7 +97,7 @@
     banner.classList.toggle("ok", age <= STALE_HOURS * 3.6e6);
     banner.textContent = msgs.join(" ");
 
-    const mode = state.mode;
+    const mode = MODE;
     const now = d.now[mode];
     $("#nowScore").textContent = now?.score ?? "–";
     $("#nowRing").style.setProperty("--c", color(now?.score));
@@ -97,6 +113,9 @@
     $("#todayWindow").textContent = today?.best_window
       ? `${t("app.best_window")}: ${fmtTime(today.best_window.start)}–${fmtTime(today.best_window.end)} (${today.best_window.score})`
       : t("app.no_window");
+    if (today?.sunrise && today?.sunset) {
+      $("#todayWindow").textContent += ` · ${t("app.sunrise")} ${fmtTime(today.sunrise)} · ${t("app.sunset")} ${fmtTime(today.sunset)}`;
+    }
 
     // tips for the selected day
     const tipsEl = $("#tips");
@@ -113,6 +132,7 @@
         <div class="dname">${esc(i === 0 ? t("app.today") : fmtDay(dateOnly(x.date)))}</div>
         <div class="dscore" style="color:${color(x.score)}">${x.score ?? "–"}</div>
         <div class="dwin">${x.best_window ? esc(fmtTime(x.best_window.start) + "–" + fmtTime(x.best_window.end) + " · " + x.best_window.score) : esc(t("app.no_window"))}</div>
+        <div class="ddrv">${esc(`${t("app.sunrise")} ${x.sunrise ? fmtTime(x.sunrise) : "–"} · ${t("app.sunset")} ${x.sunset ? fmtTime(x.sunset) : "–"}`)}</div>
         <div class="ddrv">${esc((x.drivers || []).map((k) => t("drivers." + k)).join(", "))}</div>
       </button>`).join("");
     document.querySelectorAll(".day").forEach((b) => b.addEventListener("click", () => { state.selectedDay = +b.dataset.day; render(); }));
@@ -150,7 +170,8 @@
       }
       if (s != null) {
         const bh = Math.max(2, (s / 10) * H), op = h.kind[i] === "fc" ? 0.55 : 1;
-        out += `<rect data-i="${i}" x="${x}" y="${top + H - bh}" width="${bw}" height="${bh}" rx="1.5" fill="${color(s)}" opacity="${op}"><title>${esc(fmtFull(h.t[i]))}: ${s}</title></rect>`;
+        const climbing = h.climbing[i];
+        out += `<rect data-i="${i}" x="${x}" y="${top + H - bh}" width="${bw}" height="${bh}" rx="1.5" fill="${climbing ? color(s) : "#9aa49f"}" opacity="${climbing ? op : 0.25}"><title>${esc(fmtFull(h.t[i]))}: ${s}</title></rect>`;
       } else {
         out += `<rect data-i="${i}" x="${x}" y="${top + H - 2}" width="${bw}" height="2" fill="#9aa49f" opacity=".5"/>`;
       }
@@ -197,7 +218,7 @@
     if (entry?.available) {
       try { state.data = await getJSON(`data/${state.region}/latest.json`); } catch (e) { console.error(e); }
     }
-    const days = state.data?.days?.[state.mode] || [];
+    const days = state.data?.days?.[MODE] || [];
     state.selectedDay = Math.max(0, days.findIndex((x) => x.remaining !== false));
     render();
   }
@@ -205,17 +226,16 @@
   async function init() {
     const [site, en, fr] = await Promise.all([getJSON("site-config.json"), getJSON("i18n/en.json"), getJSON("i18n/fr.json")]);
     state.site = site; state.i18n = { en, fr };
-    if (!site.modes.includes(state.mode)) state.mode = site.modes[0];
     if (!site.regions.some((r) => r.id === state.region)) state.region = site.regions[0]?.id;
     try { state.index = await getJSON("data/index.json"); } catch { state.index = { regions: [] }; }
     bind();
     await loadRegion();
+    const runId = LS.get("updateRunId", "");
+    if (runId) monitorUpdate(runId, LS.get("updateBefore", ""), true);
   }
 
-  // ---------- optional "Refresh" (dispatches the update workflow with the user's own token) ----------
+  // ---------- Update data with the user's own fine-grained token ----------
   function repoName() {
-    const saved = LS.get("repo", "");
-    if (saved) return saved;
     if (state.site?.repo) return state.site.repo;
     const host = location.hostname;
     if (host.endsWith(".github.io")) {
@@ -225,46 +245,123 @@
     return "";
   }
 
-  async function refresh() {
-    const token = LS.get("token", ""), repo = repoName(), btn = $("#refresh"), banner = $("#banner");
-    if (!token || !repo) { $("#settings").showModal(); return; }
-    btn.disabled = true;
-    const before = state.index?.processed_utc;
+  async function githubRequest(path, options = {}) {
+    const token = LS.get("token", "");
+    const response = await fetch(`https://api.github.com/repos/${repoName()}${path}`, {
+      ...options,
+      headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}`,
+        "X-GitHub-Api-Version": "2022-11-28", ...(options.headers || {}) },
+    });
+    if (response.status === 401) throw new Error("invalid_token");
+    if (response.status === 403 || response.status === 429) {
+      if (response.status === 429 || response.headers.get("X-RateLimit-Remaining") === "0") throw new Error("rate_limit");
+      throw new Error("invalid_token");
+    }
+    if (!response.ok) throw new Error("github_request");
+    return response.status === 204 ? null : response.json();
+  }
+
+  const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  async function monitorUpdate(runId, before, resumed = false) {
+    state.updating = true;
+    applyStatic();
+    const started = Date.now();
     try {
-      // GitHub REST: POST /repos/{owner}/{repo}/actions/workflows/{workflow_file}/dispatches
-      const r = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${state.site.workflow}/dispatches`, {
-        method: "POST",
-        headers: { Accept: "application/vnd.github+json", Authorization: `Bearer ${token}`, "X-GitHub-Api-Version": "2022-11-28" },
-        body: JSON.stringify({ ref: state.site.branch || "main" }),
-      });
-      if (r.status !== 204) throw new Error(`HTTP ${r.status}`);
-      banner.hidden = false; banner.textContent = t("app.refreshing");
-      const t0 = Date.now();
-      while (Date.now() - t0 < 12 * 60 * 1000) {
-        await new Promise((ok) => setTimeout(ok, 20000));
-        try {
-          const idx = await getJSON("data/index.json");
-          if (idx.processed_utc !== before) { state.index = idx; await loadRegion(); banner.textContent += " " + t("app.refresh_done"); return; }
-        } catch {}
+      while (Date.now() - started < 30 * 60 * 1000) {
+        await wait(15000);
+        let run;
+        if (runId) {
+          run = await githubRequest(`/actions/runs/${runId}`);
+        } else {
+          const query = new URLSearchParams({ event: "workflow_dispatch", branch: state.site.branch || "main", per_page: "5" });
+          const runs = await githubRequest(`/actions/workflows/${encodeURIComponent(state.site.workflow)}/runs?${query}`);
+          run = (runs.workflow_runs || []).find((item) => new Date(item.created_at).getTime() >= started - 60000);
+          if (run) {
+            runId = String(run.id);
+            LS.set("updateRunId", runId);
+          }
+        }
+        if (!run) {
+          $("#updateStatus").textContent = t("app.refresh_queued");
+          continue;
+        }
+        if (run.status !== "completed") {
+          $("#updateStatus").textContent = t(run.status === "queued" || run.status === "waiting"
+            ? "app.refresh_queued" : "app.refresh_running");
+          continue;
+        }
+        if (run.conclusion !== "success") {
+          $("#updateStatus").textContent = t("app.refresh_failed");
+          break;
+        }
+        const index = await getJSON("data/index.json");
+        if (index.processed_utc !== before) {
+          state.index = index;
+          await loadRegion();
+          $("#updateStatus").textContent = t("app.refresh_done");
+          break;
+        }
+        $("#updateStatus").textContent = t("app.refresh_running");
       }
-      banner.textContent = t("app.refresh_timeout");
-    } catch (e) {
-      banner.hidden = false; banner.textContent = `${t("app.refresh_error")} (${e.message}).`;
-    } finally { btn.disabled = false; }
+    } catch (error) {
+      const key = error.message === "invalid_token" ? "app.refresh_invalid_token"
+        : error.message === "rate_limit" ? "app.refresh_rate_limit" : "app.refresh_failed";
+      $("#updateStatus").textContent = t(key);
+    } finally {
+      state.updating = false;
+      LS.set("updateRunId", "");
+      LS.set("updateBefore", "");
+      applyStatic();
+    }
+  }
+
+  async function refresh() {
+    const token = LS.get("token", ""), repo = repoName();
+    if (!token || !repo) {
+      $("#updateSetup").hidden = false;
+      $("#updateStatus").textContent = t("app.refresh_missing_token");
+      return;
+    }
+    const cooldown = +LS.get("cooldownUntil", "0");
+    if (Date.now() < cooldown) {
+      $("#updateStatus").textContent = t("app.refresh_cooldown");
+      return;
+    }
+    const before = state.index?.processed_utc || "";
+    state.updating = true;
+    applyStatic();
+    try {
+      await githubRequest(`/actions/workflows/${encodeURIComponent(state.site.workflow)}/dispatches`, {
+        method: "POST", body: JSON.stringify({ ref: state.site.branch || "main" }),
+      });
+      LS.set("cooldownUntil", String(Date.now() + COOLDOWN_MS));
+      LS.set("updateBefore", before);
+      LS.set("updateRunId", "");
+      $("#updateStatus").textContent = t("app.refresh_queued");
+      await monitorUpdate("", before);
+    } catch (error) {
+      state.updating = false;
+      applyStatic();
+      const key = error.message === "invalid_token" ? "app.refresh_invalid_token"
+        : error.message === "rate_limit" ? "app.refresh_rate_limit" : "app.refresh_dispatch_failed";
+      $("#updateStatus").textContent = t(key);
+    }
   }
 
   function bind() {
     $("#region").addEventListener("change", (e) => { state.region = e.target.value; LS.set("region", state.region); loadRegion(); });
-    document.querySelectorAll("[data-mode]").forEach((b) => b.addEventListener("click", () => { state.mode = b.dataset.mode; LS.set("mode", state.mode); render(); }));
     document.querySelectorAll("[data-lang]").forEach((b) => b.addEventListener("click", () => { state.lang = b.dataset.lang; LS.set("lang", state.lang); render(); }));
     $("#refresh").addEventListener("click", refresh);
-    $("#settingsBtn").addEventListener("click", () => {
-      $("#repoInput").value = repoName(); $("#tokenInput").value = LS.get("token", "");
-      $("#settings").showModal();
-    });
     $("#saveSettings").addEventListener("click", () => {
-      LS.set("repo", $("#repoInput").value.trim()); LS.set("token", $("#tokenInput").value.trim()); render();
+      const value = $("#tokenInput").value.trim();
+      if (value) {
+        LS.set("token", value);
+        $("#tokenInput").value = "";
+      }
+      render();
     });
+    $("#forgetToken").addEventListener("click", () => { LS.set("token", ""); $("#updateStatus").textContent = ""; render(); });
   }
 
   init().catch((e) => {

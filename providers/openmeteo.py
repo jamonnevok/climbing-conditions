@@ -11,6 +11,8 @@ UNVERIFIED (from Open-Meteo documentation, not tested in Step 0):
 """
 from __future__ import annotations
 
+import logging
+import time
 from datetime import datetime, timedelta
 
 from pipeline.errors import FallbackError, ParseError
@@ -19,6 +21,7 @@ from pipeline.timeutil import H, iso, parse
 from .base import ForecastProvider, HourlySeries, ObservationProvider
 from .http import get
 
+log = logging.getLogger(__name__)
 URL = "https://api.open-meteo.com/v1/forecast"
 HOURLY = ["temperature_2m", "dew_point_2m", "relative_humidity_2m", "precipitation",
           "wind_speed_10m", "wind_direction_10m", "wind_gusts_10m", "cloud_cover", "shortwave_radiation"]
@@ -85,6 +88,7 @@ class OpenMeteoForecast(ForecastProvider):
     def fetch(self, regions, run, max_lead, horizon_end):
         out = {}
         for r in regions:
+            started = time.monotonic()
             j = _request(self.cfg, r, forecast_days=6)
             first = parse(j["hourly"]["time"][0])
             rows = parse_response(j, first, horizon_end)
@@ -94,6 +98,7 @@ class OpenMeteoForecast(ForecastProvider):
             out[r["id"]] = HourlySeries(kind="forecast", provider=self.name, label=self.label, hours=rows,
                                         run=None, sources=src, meta={"run_note": "model run not exposed by Open-Meteo",
                                                                     "elevation_m": j.get("elevation")})
+            log.info("[Open-Meteo] region %s forecast took %.2fs", r["id"], time.monotonic() - started)
         return out
 
 

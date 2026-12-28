@@ -21,21 +21,27 @@
     <div class="controls">
       <label class="sr" for="region" data-i18n="app.region">Region</label>
       <select id="region"></select>
-      <div class="seg" role="group" aria-label="Mode">
-        <button data-mode="comfort" data-i18n="app.comfort">Comfort</button>
-        <button data-mode="performance" data-i18n="app.performance">Performance</button>
-      </div>
       <div class="seg" role="group" aria-label="Language">
         <button data-lang="en">EN</button>
         <button data-lang="fr">FR</button>
       </div>
-      <button id="refresh" class="btn primary" hidden data-i18n="app.refresh">Refresh data</button>
-      <button id="settingsBtn" class="btn icon" aria-label="Settings" title="Settings">⚙</button>
+      <span id="lastUpdate" class="muted small"></span>
+      <button id="refresh" class="btn primary" data-i18n="app.refresh">Update data</button>
+      <button id="forgetToken" class="btn" hidden data-i18n="app.forget_token">Forget token</button>
     </div>
   </header>
 
   <main>
     <div id="banner" class="banner" hidden></div>
+    <section id="updateSetup" class="card update-setup" hidden>
+      <h2 data-i18n="app.update_setup_title">Set up data updates</h2>
+      <p data-i18n="app.token_help"></p>
+      <p class="small"><a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer" data-i18n="app.token_create_link">Create a fine-grained token</a></p>
+      <label for="tokenInput" data-i18n="app.token_label">Fine-grained GitHub token</label>
+      <input id="tokenInput" type="password" autocomplete="new-password" spellcheck="false">
+      <button id="saveSettings" class="btn" data-i18n="app.save">Save token</button>
+    </section>
+    <p id="updateStatus" class="muted small" role="status" aria-live="polite"></p>
 
     <section class="hero card" id="hero">
       <div class="ring" id="nowRing"><span id="nowScore">–</span><small>/10</small></div>
@@ -83,21 +89,6 @@
     <p id="attribution"></p>
     <p>No warranty. Conditions only; always judge the rock on site.</p>
   </footer>
-
-  <dialog id="settings">
-    <form method="dialog" class="settings">
-      <h2 data-i18n="app.settings">Settings</h2>
-      <label><span data-i18n="app.repo_label">Repository</span>
-        <input id="repoInput" placeholder="owner/repository" autocomplete="off"></label>
-      <label><span data-i18n="app.token_label">Token</span>
-        <input id="tokenInput" type="password" autocomplete="off" spellcheck="false"></label>
-      <p class="muted small" data-i18n="app.token_help"></p>
-      <div class="row-end">
-        <button value="cancel" class="btn" data-i18n="app.close">Close</button>
-        <button id="saveSettings" value="save" class="btn primary" data-i18n="app.save">Save</button>
-      </div>
-    </form>
-  </dialog>
 
   <script src="app.js" defer></script>
 </body>

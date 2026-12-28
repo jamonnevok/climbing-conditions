@@ -42,14 +42,14 @@ The pipeline runs in stages. Each stage is a separate workflow step, so a failur
 | Stage | Command | What it does |
 |---|---|---|
 | 1 | `fetch-previous` | Loads the inputs behind the currently published site. A model run that was already processed is reused, not downloaded again. |
-| 2 | `fetch-forecast` | Finds the newest ECMWF IFS run that covers the next 120 h and downloads only 7 variables. Falls back to Open-Meteo if needed. |
-| 3 | `fetch-observations` | Gets the last 72 h of IRM/KMI 10-minute data from the nearest stations, aggregated to hourly. Falls back to Open-Meteo past hours, labelled "modelled". |
+| 2 | `fetch-forecast` | Finds the newest ECMWF IFS run and downloads the required parameters/steps through 120 h once for all regions sharing a resolution. Falls back to Open-Meteo if needed. |
+| 3 | `fetch-observations` | Fetches only missing observation hours. Météo-France station fallbacks fill only missing fields; old archive hours are fetched only when needed. |
 | 4 | `site` | Copies the static frontend and translations into `dist/`. |
 | 5 | `score` | Builds one hourly timeline (observed past + forecast), then computes wetness, scores, best windows and tips, and writes JSON. |
 | 6 | `validate` | Sanity-checks the generated JSON. If it fails, nothing is deployed. |
 | 7 | `history` | Appends compact calibration rows (CSV). |
 
-Raw GRIB files are downloaded to a temporary folder and deleted as soon as they are decoded. They are never committed or published.
+Raw GRIB files are downloaded to a temporary folder and deleted as soon as they are decoded. Download bytes and elapsed seconds are logged, as are provider and per-region timings. They are never committed or published.
 
 ---
 
@@ -90,7 +90,7 @@ Open the **Actions** tab. If GitHub shows a button asking you to enable workflow
 **Actions → update-weather → Run workflow → Run workflow** (branch `main`). After a few seconds, refresh the page and a run appears.
 
 ### 2.6 Check that it worked
-Open the run. Both jobs, **build** and **deploy**, should have a green ✔. Expect about 3–6 minutes; the ECMWF download is about 125–150 MB of temporary data. The **deploy** job box shows the site URL.
+Open the run. Both jobs, **build** and **deploy**, should have a green ✔. The target runtime is about 3–4 minutes; the shared 0.25° ECMWF download is temporary. The **deploy** job box shows the site URL.
 
 ### 2.7 Find the website
 The URL is `https://<your-user>.github.io/<repository-name>/`, for example `https://jdoe.github.io/climbing-conditions/`. It is also shown in **Settings → Pages**. The very first deployment can take a minute or two to appear.
@@ -105,26 +105,21 @@ Edit files (on github.com with the ✏️ pencil, or locally followed by `git pu
 
 ## 3. Using the app
 
-- **Region / Mode / Language** controls are at the top. Your choices are stored in your browser only.
-  - **Comfort** mode: ideal temperature about 8–18 °C.
-  - **Performance** mode: ideal temperature about 2–12 °C, and stricter on humidity and wetness, for best friction.
+- **Update data**, **Region** and **Language** controls are at the top. Region and language preferences stay in your browser only. The one **Climbing** score balances warmth, moisture, rock wetness, rain, wind and sun.
 - **Now**: the score for the current hour, with its limiting factors.
 - **Tips**: for the selected day. Click a day in the outlook to switch.
 - **Hourly chart**: solid bars are observed hours, lighter bars are forecast hours. Blue dots mark rain. The dashed line is "now". Hover or tap a bar for details.
+- Daily scores and best windows use only climbing hours between sunrise/sunset and the configured local-time limits. Night hours are greyed out in the chart, but still contribute to the overnight wetness simulation.
 - **Data**: shows the model run, the latest observation, the station, the last update time, and the source of every variable.
 - A banner always shows the **real age of the data**. If the data is older than 6 h, it asks you to refresh.
 
-### Optional "Refresh" button
-GitHub only runs a workflow for someone who is authenticated. To refresh from the app:
-1. GitHub → your avatar → **Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token**.
-2. **Repository access**: *Only select repositories* → your climbing repository.
-3. **Permissions → Repository permissions → Actions: Read and write**. Metadata: read is added automatically.
-4. Set an expiry date, generate the token, and copy it.
-5. In the app, click ⚙, paste the token, check the repository (`owner/name`, filled in automatically on github.io), and click **Save**.
+### Set up "Update data"
+On first use, the setup panel links to GitHub's fine-grained token page:
+1. Select **Only select repositories**, then select this repository and no others.
+2. Under **Repository permissions**, grant only **Actions: Read and write**. Metadata read access is automatic.
+3. Generate the token, paste it into the setup panel and save. It is stored only in this browser's localStorage; it is never displayed again, logged, or published. Use **Forget token** to remove it from this browser.
 
-A **Refresh data** button then appears. It starts `update-weather` through the GitHub REST endpoint `POST /repos/{owner}/{repo}/actions/workflows/update-weather.yml/dispatches` and reloads the data when the new version is live.
-
-The token is stored **only in your browser's localStorage**. It is never put in the code or the generated files. Anyone else who opens the site just sees the last published data. Use a token limited to this one repository, and revoke it on GitHub if your device is lost.
+Click **Update data** / **Mettre à jour** to dispatch `update-weather` on `main`. The app shows queued/running/done progress, polls GitHub every 15 seconds, and reloads the published data after deployment. The button is disabled during a run and for a 10-minute cooldown. A successful response displays the timestamp of the last data update. Missing/invalid permissions, GitHub rate limits, and failed runs have explicit messages.
 
 ---
 
@@ -132,14 +127,14 @@ The token is stored **only in your browser's localStorage**. It is never put in 
 
 | Workflow | Trigger | Downloads | Deploys | Commits |
 |---|---|---|---|---|
-| `update-weather` | **Manual** (Actions tab or Refresh button) | ECMWF run (only if not already processed) + 72 h of IRM data | yes | history rows, only if new |
+| `update-weather` | **Manual** (Actions tab or Update data button) | ECMWF run (only if not already processed) + missing observation hours | yes | history rows, only if new |
 | `deploy-site` | push to `main` (code/config) or manual | none (re-scores the last inputs) | yes | no |
-| `daily-history` | daily 05:17 UTC + manual | **IRM observations only** (48 h, a few hundred KB) | **no** | observed history |
+| `daily-history` | Every 6 hours + manual | **IRM and Météo-France observations** (48 h; archive only for missing older hours) | **no** | observed history |
 | `tests` | pull requests, manual | none | no | no |
 | `step0-verify` | manual | small samples from every source | no | no |
 
 - **No automatic forecast updates.** Data is only refreshed when you ask for it. The one scheduled job is the quiet `daily-history`, which never touches the website and downloads no forecast. You can switch it off with `history.enabled: false` in `config/pipeline.yaml`, or with **Actions → daily-history → ⋯ → Disable workflow**.
-- **Run selection.** ECMWF publishes 4 runs a day (00/06/12/18 UTC), each about 7–12 h after its start time. The pipeline picks the newest run whose files reach the step needed to cover the next 120 h, by asking the official client which runs exist. A run that was already processed is reused with no download, while observations are always fetched fresh.
+- **Run selection.** ECMWF publishes 4 runs a day (00/06/12/18 UTC), each about 7–12 h after its start time. The pipeline picks the newest available run up to the configured 120 h lead. Regions sharing a resolution are fetched together; a processed run is reused. Observations request only gaps.
 - **Concurrency.** All workflows share the `weather-data` concurrency group, so two runs can never update data or deploy at the same time.
 - **Failures.** Deployment only happens after `validate` passes. If ECMWF and Open-Meteo both fail, the previous forecast is reused **with its real run time** and a visible warning. If there is no previous forecast either, the run fails and the old site stays online.
 - **Free-tier compatibility.** Standard GitHub-hosted runners are free for public repositories. The site is about 0.2 MB, far below the 1 GB Pages limit. A custom-workflow deployment is not subject to the 10-builds-per-hour Pages limit.
@@ -233,14 +228,14 @@ Add an entry to `config/regions.yaml`. No code change is needed:
 Then run **update-weather** once so the new region gets data. Belgian stations are discovered dynamically: the nearest active stations within `max_distance_km` are used per variable, and missing values are taken from the next station. French regions use the fixed station order in `stations.fixed`, then the department archive and Open-Meteo past data as per-variable fallbacks. ECMWF downloads are grouped by resolution.
 
 ### Tune the score
-`config/scoring.yaml` holds the ideal temperature bands and weights per mode, humidity and dewpoint-spread thresholds, the wind curve, the rain thresholds, the wetness/drying coefficients, the caps, the daytime hours, the window lengths, and the driver thresholds. After pushing a change, the site is re-scored with the same weather inputs, so you can compare the effect directly.
+`config/scoring.yaml` holds the single climbing score's temperature band, component weights and moisture thresholds, plus the wind curve, rain thresholds, wetness/drying coefficients, caps, local time bounds, window lengths, and driver thresholds. Wetness continues to simulate through the night; daylight only limits scores, tips and proposed climbing windows.
 
 ### Edit tips
 `config/tips.yaml` holds the rules (conditions, priority, translation key, maximum number of tips shown). `config/i18n/en.json` and `fr.json` hold all texts. A test checks that every rule has a translation in both languages and that both files have the same keys.
 
 ### Other settings
 `config/pipeline.yaml`:
-- `forecast.ecmwf.resolution`: default `"0p25"`; override per region under `forecast.ecmwf.resolution` (the French regions use `"0p1"`). `0p1` uses larger downloads.
+- `forecast.ecmwf.resolution`: default `"0p25"`; override per region under `forecast.ecmwf.resolution`. `0p1` is substantially slower and should be avoided unless the extra resolution is essential.
 - Forecast horizon, observation lookback, and history on/off.
 
 Regional forecast settings in `config/regions.yaml` include `land_aware_interpolation` (exclude ECMWF sea cells for regions where enabled), `target_altitude_m`, and configurable temperature/dewpoint lapse rates. Sainte-Victoire currently targets 931 m; Namur and Calanques have no altitude adjustment. Set the GitHub Actions secret `METEOFRANCE_API_KEY` for DPObs live observations; if it is absent or unavailable, the pipeline warns and falls back to the public archive and then Open-Meteo past data.
@@ -253,8 +248,8 @@ Hourly rows use UTC internally. Each row covers `[start, start+1 h)`. Six compon
 
 | Component | Formula (defaults) |
 |---|---|
-| Temperature | 1 inside the mode's ideal band, then falls linearly to 0 at 10 °C outside it |
-| Moisture | 50 % RH score (1 at ≤ 65 %, 0 at ≥ 95 % in comfort mode) + 50 % dewpoint-spread score (0 at ≤ 1 °C, 1 at ≥ 8 °C) |
+| Temperature | 1 inside [5, 15] °C, then falls linearly to 0 at 10 °C outside it |
+| Moisture | 50 % RH score (1 at 60 %, 0 at 92 %) + 50 % dewpoint-spread score (0 at 1.5 °C, 1 at 9 °C) |
 | Wetness | 1 − W / 1 mm, where W is the wet-rock index (below) |
 | Rain | min(1 − P(now)/1 mm, 1 − 0.5·P(next 3 h)/1 mm) |
 | Wind | curve: 0 m/s → 0.6, 2–6 m/s → 1, 10 m/s → 0.4, 15 m/s → 0 |
@@ -268,7 +263,7 @@ Hourly rows use UTC internally. Each row covers `[start, start+1 h)`. Six compon
 `drying = 0.15·VPD(kPa)·(1 + 0.15·min(wind, 8)) + 0.3·SW/1000` mm/h.
 It starts 72 h back to warm up. If an input is missing, W is carried forward unchanged and that hour gets no score; nothing is guessed.
 
-- **Daily score:** the mean over 08:00–20:00 local time. If fewer than half of those hours are available, it is marked partial.
+- **Daily score:** the mean from max(08:00, sunrise) to min(20:00, sunset), in local time. If fewer than half of the climbing hours are available, it is marked partial. Sunrise/sunset use a local astronomical approximation; wetness still evolves overnight.
 - **Best window:** the best 2 h mean, extended to 3–4 h if the mean stays within 0.3 of it. For today, only hours from now on count.
 - **Drying time:** the hours until W ≤ 0.2 mm.
 
@@ -280,10 +275,10 @@ It starts 72 h back to warm up. If an input is missing, W is carried forward unc
 
 | File | Content | Written by |
 |---|---|---|
-| `history/observed/<region>/<YYYY-MM>.csv` | Observed hourly temp, dewpoint, RH, rain, wind, radiation, wet index, comfort/performance scores, station, gap-fill flags | `daily-history` (daily) + `update-weather` |
-| `history/forecast/<region>/<YYYY-MM>.csv` | Every forecast hour of every **newly processed** ECMWF run: run time, lead time, variables, wet index, scores | `update-weather` |
+| `history/observed/<region>/<YYYY-MM>.csv` | Observed hourly temp, dewpoint, RH, rain, wind, radiation, wet index, scores, station, gap-fill flags | `daily-history` (daily) + `update-weather` |
+| `history/forecast/<region>/<YYYY-MM>.csv` | Every forecast hour of every **newly processed** ECMWF run: run time, lead time, variables, wet index, climbing score | `update-weather` |
 
-Rows are de-duplicated and never rewritten.
+Rows are de-duplicated. Legacy score columns are retained for existing history rows; new records use `score_climbing`.
 
 **Expected growth per region:**
 - Observed history: about 70 bytes × 24 h × 365 ≈ **0.6 MB/year**.
@@ -299,9 +294,9 @@ Rows are de-duplicated and never rewritten.
 
 ## 10. French regions and calibration
 
-The Provence regions use ECMWF IFS 0.1° forecasts, fixed station lists, Météo-France DPObs v2 live observations (when `METEOFRANCE_API_KEY` is configured), the public department-13 hourly archive for hours older than the 24-hour live window, and Open-Meteo past data as the final fallback. The `daily-history` workflow runs every six hours and records observations without downloading a forecast or deploying the site.
+The Provence regions use shared ECMWF IFS 0.25° forecasts, fixed station lists, Météo-France DPObs v2 live observations (when `METEOFRANCE_API_KEY` is configured), the public department-13 hourly archive for missing hours older than the 24-hour live window, and Open-Meteo past data as the final fallback. The `daily-history` workflow runs every six hours and records observations without downloading a forecast or deploying the site.
 
-The French station list is intentionally fixed in `config/regions.yaml`; the first station is tried first and remaining stations fill missing variables or hours. The provider requests hourly GeoJSON from `/station/horaire` using the `apikey` header. As in the IRM AWS convention, values timestamped at `HH:00 UTC` describe `[HH-1:00, HH:00)` and are keyed by the hour start. The DPObs endpoint is throttled below 60 requests per minute and retries HTTP 429 responses.
+The French station list is intentionally fixed in `config/regions.yaml`; fallback stations are queried only for missing values after the primary station. The provider requests hourly GeoJSON from `/station/horaire` using the `apikey` header, at no more than 90 requests per minute (below the API limit of 100), and retries HTTP 429 responses. As in the IRM AWS convention, values timestamped at `HH:00 UTC` describe `[HH-1:00, HH:00)` and are keyed by the hour start. The department-13 archive is cached by UTC date in Actions and downloaded only for missing hours older than 24 hours.
 
 Parameters to calibrate include the regional ECMWF resolution, land-aware interpolation flag, target altitude and lapse rates, the fixed station ordering, wetness coefficients, and any regional wind-regime settings. Météo-France API keys are Actions secrets and are exposed only to the observation steps that need them.
 

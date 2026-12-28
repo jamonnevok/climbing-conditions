@@ -40,12 +40,23 @@ jobs:
       - name: Load previously published inputs (to skip already-processed runs)
         run: python -m pipeline fetch-previous --base-url "${{ steps.pages.outputs.base_url }}"
 
+      - name: Select archive cache date
+        id: archive-date
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Météo-France archive for today
+        uses: actions/cache@v4
+        with:
+          path: work/meteofrance-archive
+          key: meteofrance-archive-${{ steps.archive-date.outputs.date }}
+
       - name: Fetch forecast (ECMWF, fallback Open-Meteo)
         run: python -m pipeline fetch-forecast
 
       - name: Fetch observations (IRM/KMI and Météo-France, fallbacks)
         env:
           METEOFRANCE_API_KEY: ${{ secrets.METEOFRANCE_API_KEY }}
+          CCA_ARCHIVE_CACHE_DIR: work/meteofrance-archive
         run: python -m pipeline fetch-observations
 
       - name: Build static frontend

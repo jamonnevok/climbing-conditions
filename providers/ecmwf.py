@@ -15,6 +15,7 @@ import logging
 import math
 import os
 import tempfile
+import time
 from datetime import datetime, timedelta, timezone
 
 from pipeline.errors import ForecastDownloadError, ParseError
@@ -91,6 +92,7 @@ class EcmwfProvider(ForecastProvider):
         return newest, min(90, self.max_step)
 
     def fetch(self, regions, run, max_lead, horizon_end):
+        started = time.monotonic()
         client = self._client()
         steps = list(range(0, max_lead + 1, self.step))
         params = ["2t", "2d", "tp", "10u", "10v", "10fg", "tcc", "ssrd"]
@@ -114,13 +116,17 @@ class EcmwfProvider(ForecastProvider):
                         time.sleep(self.retry_wait * attempt)
             if last_err is not None:
                 raise ForecastDownloadError(f"ECMWF download failed for run {iso(run)}: {last_err!r}")
-            size_mb = os.path.getsize(target) / 1e6
-            log.info("[ECMWF] downloaded %.1f MB for %d steps", size_mb, len(steps))
+            size_bytes = os.path.getsize(target)
+            size_mb = size_bytes / 1e6
+            log.info("[ECMWF] downloaded %d bytes (%.1f MB) for %d steps", size_bytes, size_mb, len(steps))
             points = self._decode(target, regions)
         # GRIB file is deleted with the temporary directory here.
         out = {}
         for r in regions:
+            region_started = time.monotonic()
             out[r["id"]] = self._to_series(r, run, points[r["id"]], max_lead, size_mb)
+            log.info("[ECMWF] region %s processed in %.2fs", r["id"], time.monotonic() - region_started)
+        log.info("[ECMWF] fetch and decode completed in %.2fs", time.monotonic() - started)
         return out
 
     def _decode(self, path: str, regions: list[dict]) -> dict:
@@ -129,6 +135,7 @@ class EcmwfProvider(ForecastProvider):
         except ImportError as e:  # pragma: no cover
             raise ParseError(f"eccodes not installed: {e}")
         raw = {r["id"]: {p: {} for p in PARAMS} for r in regions}
+        region_started = {r["id"]: time.monotonic() for r in regions}
         n = 0
         try:
             with open(path, "rb") as f:
@@ -162,6 +169,8 @@ class EcmwfProvider(ForecastProvider):
                     if elev_near:
                         heights[step] = _idw(elev_near, use_land) / 9.80665
             pts[region_id] = {"values": vals, "grid_elevation_m": heights}
+            log.info("[ECMWF] region %s grid decode took %.2fs",
+                     region_id, time.monotonic() - region_started[region_id])
         return pts
 
     def _to_series(self, region, run, decoded, max_lead, size_mb) -> HourlySeries:

@@ -34,6 +34,10 @@ main > * { min-width: 0; }
 .card h2 { font-size: 1rem; margin: 0 0 10px; }
 .banner { background: var(--warn-bg); border: 1px solid var(--warn-line); border-radius: var(--radius);
           padding: 10px 14px; font-size: .92rem; }
+.update-setup { display: grid; gap: 8px; }
+.update-setup h2, .update-setup p { margin: 0; }
+.update-setup input { max-width: 520px; }
+#updateStatus { margin: -6px 4px 0; min-height: 1.2em; }
 .hero { display: flex; gap: 20px; align-items: center; }
 .ring { --c: #999; flex: none; width: 116px; height: 116px; border-radius: 50%; display: grid; place-content: center;
         text-align: center; border: 9px solid var(--c); }

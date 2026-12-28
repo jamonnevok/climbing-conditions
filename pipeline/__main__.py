@@ -19,6 +19,8 @@ import logging
 import os
 import shutil
 import sys
+import time
+import csv
 from datetime import timedelta
 from pathlib import Path
 
@@ -116,6 +118,7 @@ def cmd_fetch_forecast(args):
                                                        "resolution": resolution}}}
             prov = FORECAST[name](pcfg)
             try:
+                provider_started = time.monotonic()
                 run, lead = prov.latest_run(horizon_end)
                 reused = _reuse_previous(regions, name, run, lead, cfg) if run else None
                 if reused:
@@ -123,6 +126,10 @@ def cmd_fetch_forecast(args):
                     result, new_run = reused, False
                 else:
                     result, new_run = prov.fetch(regions, run, lead, horizon_end), True
+                elapsed = time.monotonic() - provider_started
+                log.info("[%s] provider fetch for %d region(s) took %.2fs", name.upper(), len(regions), elapsed)
+                for r in regions:
+                    log.info("[%s] region %s forecast ready", name.upper(), r["id"])
                 for s in result.values():
                     s.meta["fallback"] = i > 0
                     s.meta["reused"] = not new_run
@@ -179,15 +186,50 @@ def _fetch_obs(region, cfg, state, lookback_h, chain=None):
     start = end - timedelta(hours=lookback_h)
     providers = chain or region["providers"]["observation"]
     if region["country"] == "FR":
-        merged, sources, provider_meta = {}, {}, []
+        from providers.meteo_france import OBSERVATION_VARS
+
+        merged, sources, provider_meta = _historic_fr_observations(region, start, end), {}, []
+        merge_vars = (*OBSERVATION_VARS, "cloud_pct", "sw_wm2")
+        for key, values in merged.items():
+            for var, value in values.items():
+                if value is not None:
+                    sources.setdefault(var, "Météo-France observation history")
         for name in providers:
+            missing = {
+                key: {var for var in OBSERVATION_VARS if values.get(var) is None}
+                for key, values in merged.items()
+            }
+            t = start
+            while t < end:
+                missing.setdefault(iso(t), set(OBSERVATION_VARS))
+                t += timedelta(hours=1)
+            if name == "openmeteo_past":
+                for key in missing:
+                    for var in ("cloud_pct", "sw_wm2"):
+                        if merged.get(key, {}).get(var) is None:
+                            missing[key].add(var)
+            missing = {key: values for key, values in missing.items() if values}
+            if name == "meteofrance_archive":
+                cutoff = end - timedelta(hours=24)
+                missing = {key: values for key, values in missing.items() if parse(key) < cutoff}
+            elif name == "meteofrance_obs":
+                live_start = max(start, end - timedelta(hours=24))
+                missing = {key: values for key, values in missing.items() if parse(key) >= live_start}
+            if not missing:
+                break
             try:
-                s = OBSERVATION[name](cfg["pipeline"]).fetch(region, start, end)
+                provider_started = time.monotonic()
+                provider = OBSERVATION[name](cfg["pipeline"])
+                if name.startswith("meteofrance_"):
+                    s = provider.fetch(region, start, end, needed=missing)
+                else:
+                    s = provider.fetch(region, start, end)
+                log.info("[%s] region %s observation fetch took %.2fs",
+                         name.upper(), region["id"], time.monotonic() - provider_started)
                 provider_meta.append({"name": name, "meta": s.meta})
                 for key, values in s.hours.items():
                     target = merged.setdefault(key, {})
-                    for var in ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "wind_dir_deg",
-                                "gust_ms", "cloud_pct", "sw_wm2"):
+                    for var in merge_vars:
                         if target.get(var) is None and values.get(var) is not None:
                             target[var] = values[var]
                             sources.setdefault(var, s.sources.get(var, s.label))
@@ -210,23 +252,61 @@ def _fetch_obs(region, cfg, state, lookback_h, chain=None):
                   "provisional": any(item["meta"].get("provisional") for item in provider_meta),
                   "providers": provider_meta})
     for i, name in enumerate(providers):
+        provider_started = time.monotonic()
         try:
             s = OBSERVATION[name](cfg["pipeline"]).fetch(region, start, end)
+            log.info("[%s] region %s observation fetch took %.2fs",
+                     name.upper(), region["id"], time.monotonic() - provider_started)
             s.meta["fallback"] = i > 0
             if not s.meta.get("last_complete_hour"):
                 raise ObservationDownloadError("no usable hours returned")
             return s
         except Exception as e:
+            log.info("[%s] region %s observation attempt failed after %.2fs",
+                     name.upper(), region["id"], time.monotonic() - provider_started)
             tag = "IRM" if i == 0 else "FALLBACK"
             print(f"::warning::[{tag}] observation provider {name} failed for {region['id']}: {e}")
             _warn(state, region["id"], f"observations: {name}: {e}")
     return None
 
 
+def _historic_fr_observations(region, start, end):
+    """Load prior published observations and committed history without refetching them."""
+    from providers.meteo_france import OBSERVATION_VARS
+
+    merged = {}
+    merge_vars = (*OBSERVATION_VARS, "cloud_pct", "sw_wm2")
+    previous = _read(WORK / "previous" / region["id"] / "inputs.json") or {}
+    observation = previous.get("observation") or {}
+    for key, row in observation.get("hours", {}).items():
+        if iso(start) <= key < iso(end):
+            merged[key] = {var: row.get(var) for var in merge_vars}
+    month = start.strftime("%Y-%m")
+    while month <= end.strftime("%Y-%m"):
+        path = HISTORY / "observed" / region["id"] / f"{month}.csv"
+        if path.exists():
+            with path.open(newline="", encoding="utf-8") as handle:
+                for item in csv.DictReader(handle):
+                    key = item.get("t", "")
+                    if not (iso(start) <= key < iso(end)):
+                        continue
+                    target = merged.setdefault(key, {})
+                    for var in merge_vars:
+                        if target.get(var) is None and item.get(var) not in (None, ""):
+                            try:
+                                target[var] = float(item[var])
+                            except ValueError:
+                                continue
+        year, mon = (int(part) for part in month.split("-"))
+        month = (f"{year + 1:04d}-01" if mon == 12 else f"{year:04d}-{mon + 1:02d}")
+    return merged
+
+
 def cmd_fetch_observations(args):
     cfg = _cfg()
     state = _state()
     for r in cfg["regions"]:
+        region_started = time.monotonic()
         s = _fetch_obs(r, cfg, state, cfg["pipeline"]["observations"]["lookback_hours"])
         p = WORK / "inputs" / r["id"] / "observation.json"
         if s is None:
@@ -235,6 +315,7 @@ def cmd_fetch_observations(args):
             _warn(state, r["id"], "no observations available: wetness spin-up uses forecast hours only")
         else:
             _write(p, s.to_dict())
+        log.info("region %s observation processing took %.2fs", r["id"], time.monotonic() - region_started)
     _save_state(state)
 
 
@@ -335,8 +416,14 @@ def cmd_validate(args):
             continue
         h = d["hourly"]
         n = len(h["t"])
+        if set(d.get("days", {})) != {"climbing"} or set(d.get("now", {})) != {"climbing"}:
+            problems.append(f"{entry['id']}: output must contain only the climbing mode")
+        if set(h.get("score", {})) != {"climbing"} or set(h.get("drivers", {})) != {"climbing"}:
+            problems.append(f"{entry['id']}: hourly score and drivers must contain only climbing")
         if n == 0:
             problems.append(f"{entry['id']}: empty timeline")
+        if len(h.get("climbing", [])) != n:
+            problems.append(f"{entry['id']}: hourly.climbing length {len(h.get('climbing', []))} != {n}")
         for k in ("temp_c", "rh", "precip_mm", "wind_ms", "wet_mm"):
             if len(h[k]) != n:
                 problems.append(f"{entry['id']}: hourly.{k} length {len(h[k])} != {n}")

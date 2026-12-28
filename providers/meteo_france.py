@@ -10,6 +10,7 @@ import re
 import time
 from datetime import datetime, timedelta, timezone
 from functools import lru_cache
+from pathlib import Path
 from urllib.parse import urlsplit
 
 import requests
@@ -32,6 +33,8 @@ VARS = {
     "dd": ("wind_dir_deg", float),
     "raf": ("gust_ms", float),
 }
+OBSERVATION_VARS = tuple(normal for normal, _ in VARS.values())
+_last_dpobs_request = None
 
 
 def _features(payload):
@@ -79,17 +82,18 @@ class MeteoFranceObs(ObservationProvider):
     def __init__(self, cfg):
         super().__init__(cfg)
         self.api_key = os.environ.get("METEOFRANCE_API_KEY")
-        self.last_request = None
+        self.request_interval = 60.0 / 90.0
 
     def _get(self, params):
+        global _last_dpobs_request
         if not self.api_key:
             raise ObservationDownloadError("METEOFRANCE_API_KEY is missing")
         for attempt in range(5):
-            if self.last_request is not None:
-                wait = 1.01 - (time.monotonic() - self.last_request)
+            if _last_dpobs_request is not None:
+                wait = self.request_interval - (time.monotonic() - _last_dpobs_request)
                 if wait > 0:
                     time.sleep(wait)
-            self.last_request = time.monotonic()
+            _last_dpobs_request = time.monotonic()
             try:
                 response = requests.get(f"{DPOBS}/station/horaire", params=params,
                                         headers={"apikey": self.api_key}, timeout=60)
@@ -102,7 +106,7 @@ class MeteoFranceObs(ObservationProvider):
                     retry_after = float(response.headers.get("Retry-After", 2 ** attempt))
                 except (TypeError, ValueError):
                     retry_after = 2 ** attempt
-                time.sleep(min(120, max(1.01, retry_after)))
+                time.sleep(min(120, max(self.request_interval, retry_after)))
                 continue
             if response.status_code != 200:
                 raise ObservationDownloadError(f"Météo-France HTTP {response.status_code}")
@@ -112,7 +116,7 @@ class MeteoFranceObs(ObservationProvider):
                 raise ParseError(f"Météo-France GeoJSON: {exc}") from exc
         raise ObservationDownloadError("Météo-France request failed")
 
-    def fetch(self, region, start, end):
+    def fetch(self, region, start, end, needed=None):
         if not self.api_key:
             raise ObservationDownloadError("METEOFRANCE_API_KEY is missing")
         live_start = max(start, end - timedelta(hours=LIVE_HOURS))
@@ -123,8 +127,16 @@ class MeteoFranceObs(ObservationProvider):
         while t < end:
             # Like IRM AWS, validity timestamps label the end of the hour; a value
             # at 10:00 UTC belongs to [09:00, 10:00) in the published timeline.
+            key = iso(t)
+            missing = set((needed or {}).get(key, OBSERVATION_VARS))
+            missing &= set(OBSERVATION_VARS)
+            if not missing:
+                t += H
+                continue
             request_time = t + H
             for station in station_ids:
+                if not missing:
+                    break
                 try:
                     features = self._get({"id_station": station,
                                           "date": request_time.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -136,11 +148,12 @@ class MeteoFranceObs(ObservationProvider):
                 if not matched:
                     continue
                 normalized = _normalise_feature(matched[0])
-                key = iso(t)
                 target = rows.setdefault(key, {})
-                for var, value in normalized.items():
-                    if target.get(var) is None and value is not None:
+                for var in tuple(missing):
+                    value = normalized.get(var)
+                    if value is not None:
                         target[var] = value
+                        missing.discard(var)
                         used.setdefault(var, set()).add(station)
             t += H
         if not rows:
@@ -159,11 +172,9 @@ class MeteoFranceObs(ObservationProvider):
 
 
 @lru_cache(maxsize=2)
-def _archive_rows(url):
-    response = requests.get(url, timeout=120)
-    response.raise_for_status()
+def _parse_archive(content):
     try:
-        body = gzip.decompress(response.content)
+        body = gzip.decompress(content)
         reader = csv.DictReader(io.TextIOWrapper(io.BytesIO(body), encoding="utf-8-sig"), delimiter=";")
         rows = {}
         for row in reader:
@@ -176,6 +187,13 @@ def _archive_rows(url):
         return rows
     except (OSError, EOFError, csv.Error) as exc:
         raise ParseError(f"Météo-France archive CSV: {exc}") from exc
+
+
+@lru_cache(maxsize=2)
+def _archive_rows(url):
+    response = requests.get(url, timeout=120)
+    response.raise_for_status()
+    return _parse_archive(response.content)
 
 
 def archive_url(now):
@@ -194,16 +212,33 @@ class MeteoFranceArchive(ObservationProvider):
     name = "meteofrance_archive"
     label = "Météo-France département 13 hourly archive"
 
-    def fetch(self, region, start, end):
+    def fetch(self, region, start, end, needed=None):
+        cutoff = end - timedelta(hours=LIVE_HOURS)
+        needed = needed or {iso(t): set(OBSERVATION_VARS) for t in
+                            (start + H * i for i in range(max(0, int((end - start) / H))))}
+        needed = {key: set(values) & set(OBSERVATION_VARS) for key, values in needed.items()
+                  if parse(key) < cutoff}
+        needed = {key: values for key, values in needed.items() if values}
+        if not needed:
+            raise ObservationDownloadError("No missing archive hours older than 24 hours")
         try:
-            rows = _archive_rows(archive_url(end))
+            day = end.astimezone(timezone.utc).date().isoformat()
+            cache_dir = Path(os.environ.get("CCA_ARCHIVE_CACHE_DIR", "work/meteofrance-archive"))
+            cache_dir.mkdir(parents=True, exist_ok=True)
+            cache_file = cache_dir / f"department-13-{day}.csv.gz"
+            if cache_file.exists():
+                rows = _parse_archive(cache_file.read_bytes())
+            else:
+                url = archive_url(end)
+                response = requests.get(url, timeout=120)
+                response.raise_for_status()
+                cache_file.write_bytes(response.content)
+                rows = _parse_archive(response.content)
         except (requests.RequestException, ValueError) as exc:
             raise ObservationDownloadError(f"Météo-France archive unavailable: {exc}") from exc
         stations = region["stations"]["fixed"]
         output = {}
-        t = start
-        while t < min(end, end - timedelta(hours=LIVE_HOURS)):
-            key = iso(t)
+        for key, missing in needed.items():
             for station in stations:
                 source = rows.get((station, key))
                 if source is None:
@@ -217,11 +252,11 @@ class MeteoFranceArchive(ObservationProvider):
                     "wind_dir_deg": _float(source.get("DD")),
                     "gust_ms": _float(source.get("FXI")),
                 }
-                if all(value is None for value in values.values()):
+                values = {var: value for var, value in values.items() if var in missing and value is not None}
+                if not values:
                     continue
                 output[key] = values
                 break
-            t += H
         if not output:
             raise ObservationDownloadError("No matching department 13 station rows in archive")
         for row in output.values():

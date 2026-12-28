@@ -59,6 +59,94 @@ def test_dpobs_429_is_retried_and_header_is_apikey(monkeypatch):
     monkeypatch.setattr(mf.time, "sleep", lambda _: None)
     assert mf.MeteoFranceObs({})._get({"format": "geojson"}) == []
     assert headers == [{"apikey": "fixture-key"}, {"apikey": "fixture-key"}]
+    assert 60 / mf.MeteoFranceObs({}).request_interval == pytest.approx(90)
+
+
+def test_dpobs_throttle_is_shared_across_provider_instances(monkeypatch):
+    monkeypatch.setenv("METEOFRANCE_API_KEY", "fixture-key")
+    monkeypatch.setattr(mf, "_last_dpobs_request", None)
+    clock = [0.0]
+    request_times = []
+
+    class Response:
+        status_code = 200
+        headers = {}
+
+        def json(self):
+            return {"features": []}
+
+    def fake_get(*_args, **_kwargs):
+        request_times.append(clock[0])
+        return Response()
+
+    monkeypatch.setattr(mf.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(mf.time, "sleep", lambda seconds: clock.__setitem__(0, clock[0] + seconds))
+    monkeypatch.setattr(mf.requests, "get", fake_get)
+
+    mf.MeteoFranceObs({})._get({})
+    mf.MeteoFranceObs({})._get({})
+
+    assert request_times[1] - request_times[0] >= 60 / 90
+
+
+def test_dpobs_fetches_only_missing_hours_and_uses_station_fallback_for_missing_fields(monkeypatch):
+    monkeypatch.setenv("METEOFRANCE_API_KEY", "fixture-key")
+    start = datetime(2026, 12, 27, 10, tzinfo=UTC)
+    end = start + timedelta(hours=1)
+    calls = []
+
+    def fake_get(self, params):
+        station = params["id_station"]
+        request_time = datetime.strptime(params["date"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=UTC)
+        calls.append((station, request_time))
+        properties = {"validity_time": request_time.isoformat()}
+        if station == "13022003":
+            properties["t"] = 283.15
+        elif station == "13055029":
+            properties["td"] = 278.15
+        return [properties]
+
+    monkeypatch.setattr(mf.MeteoFranceObs, "_get", fake_get)
+    needed = {mf.iso(start): {"temp_c", "dewpoint_c"}}
+    result = mf.MeteoFranceObs({}).fetch(REGION, start, end, needed=needed)
+    assert [station for station, _ in calls] == ["13022003", "13055029"]
+    assert result.hours[mf.iso(start)]["temp_c"] == pytest.approx(10)
+    assert result.hours[mf.iso(start)]["dewpoint_c"] == pytest.approx(5)
+
+
+def test_archive_download_is_cached_once_per_utc_day(monkeypatch, tmp_path):
+    end = datetime(2026, 12, 27, 12, tzinfo=UTC)
+    key = mf.iso(end - timedelta(hours=26))
+    raw = ("NUM_POSTE;AAAAMMJJHH;T;TD;U;RR1;FF;DD;FXI\n"
+           "13022003;2026122611;9.0;4.0;70;0.2;3;300;8\n").encode()
+    compressed = gzip.compress(raw)
+    calls = []
+
+    class Response:
+        content = compressed
+        def raise_for_status(self):
+            pass
+
+    monkeypatch.setenv("CCA_ARCHIVE_CACHE_DIR", str(tmp_path))
+    monkeypatch.setattr(mf, "archive_url", lambda _: "https://data.test/archive.csv.gz")
+    monkeypatch.setattr(mf.requests, "get", lambda *args, **kwargs: (calls.append(args[0]) or Response()))
+    mf._parse_archive.cache_clear()
+    provider = mf.MeteoFranceArchive({})
+    needed = {key: {"temp_c"}}
+    first = provider.fetch(REGION, end - timedelta(hours=30), end, needed=needed)
+    second = provider.fetch(REGION, end - timedelta(hours=30), end, needed=needed)
+    assert first.hours[key]["temp_c"] == second.hours[key]["temp_c"] == 9
+    assert calls == ["https://data.test/archive.csv.gz"]
+
+
+def test_archive_is_skipped_when_only_recent_hours_are_missing(monkeypatch):
+    end = datetime(2026, 12, 27, 12, tzinfo=UTC)
+    recent = mf.iso(end - timedelta(hours=1))
+    monkeypatch.setattr(mf, "archive_url", lambda _: pytest.fail("archive should not be requested"))
+
+    with pytest.raises(ObservationDownloadError, match="No missing archive hours"):
+        mf.MeteoFranceArchive({}).fetch(
+            REGION, end - timedelta(hours=2), end, needed={recent: {"temp_c"}})
 
 
 def test_archive_maps_utc_hour_end_to_hour_start(monkeypatch):

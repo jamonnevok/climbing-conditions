@@ -10,9 +10,9 @@ import csv
 from pathlib import Path
 
 OBS_COLS = ["t", "provider", "station", "temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "wind_dir_deg",
-            "gust_ms", "sw_wm2", "wet_mm", "score_comfort", "score_performance", "fill"]
+            "gust_ms", "sw_wm2", "wet_mm", "score_comfort", "score_performance", "score_climbing", "fill"]
 FC_COLS = ["run", "t", "lead_h", "provider", "temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "cloud_pct",
-           "wind_dir_deg", "gust_ms", "sw_wm2", "wet_mm", "score_comfort", "score_performance"]
+           "wind_dir_deg", "gust_ms", "sw_wm2", "wet_mm", "score_comfort", "score_performance", "score_climbing"]
 
 
 def _append(path: Path, cols: list[str], rows: list[dict], key) -> int:
@@ -20,7 +20,15 @@ def _append(path: Path, cols: list[str], rows: list[dict], key) -> int:
     existing = set()
     if path.exists():
         with open(path, newline="", encoding="utf-8") as f:
-            existing = {key(r) for r in csv.DictReader(f)}
+            reader = csv.DictReader(f)
+            old_rows = list(reader)
+            old_cols = reader.fieldnames or []
+            existing = {key(r) for r in old_rows}
+        if old_cols != cols:
+            with open(path, "w", newline="", encoding="utf-8") as f:
+                w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+                w.writeheader()
+                w.writerows(old_rows)
     new = [r for r in rows if key({k: str(v) for k, v in r.items()}) not in existing]
     if not new:
         return 0
@@ -48,7 +56,7 @@ def observed_rows(out: dict, since: str | None = None) -> list[dict]:
         rows.append({"t": t, "provider": m["observation_provider"], "station": st.get("code", ""),
                      **{k: h[k][i] for k in ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms",
                                               "wind_dir_deg", "gust_ms", "sw_wm2", "wet_mm")},
-                     "score_comfort": h["score"]["comfort"][i], "score_performance": h["score"]["performance"][i],
+                     "score_climbing": h["score"]["climbing"][i],
                      "fill": "|".join(h["fill"][i])})
     return rows
 
@@ -65,7 +73,7 @@ def forecast_rows(out: dict) -> list[dict]:
         rows.append({"run": run, "t": t, "lead_h": lead, "provider": m["forecast_provider"],
                      **{k: h[k][i] for k in ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "cloud_pct",
                                              "wind_dir_deg", "gust_ms", "sw_wm2", "wet_mm")},
-                     "score_comfort": h["score"]["comfort"][i], "score_performance": h["score"]["performance"][i]})
+                     "score_climbing": h["score"]["climbing"][i]})
     return rows
 
 

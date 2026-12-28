@@ -16,13 +16,17 @@ def test_regions_valid():
     assert provence["fr-sainte-victoire"]["forecast"]["target_altitude_m"] == 931
     assert "land_aware_interpolation" not in provence["fr-sainte-victoire"]["forecast"]
     assert "target_altitude_m" not in provence["fr-calanques"]["forecast"]
+    assert all(x["forecast"]["ecmwf"]["resolution"] == "0p25" for x in provence.values())
 
 
 def test_weights_match_spec():
     m = config.load_scoring()["modes"]
-    assert m["comfort"]["weights"] == {"temperature": 30, "moisture": 15, "wetness": 25, "rain": 10, "wind": 10, "sun": 10}
-    assert m["performance"]["weights"] == {"temperature": 25, "moisture": 25, "wetness": 30, "rain": 10, "wind": 5, "sun": 5}
-    assert m["comfort"]["temp_ideal_c"] == [8, 18] and m["performance"]["temp_ideal_c"] == [2, 12]
+    assert set(m) == {"climbing"}
+    assert m["climbing"]["weights"] == {"temperature": 27.5, "moisture": 20, "wetness": 27.5,
+                                         "rain": 10, "wind": 7.5, "sun": 7.5}
+    assert m["climbing"]["temp_ideal_c"] == [5, 15]
+    assert m["climbing"]["moisture"] == {"rh_good": 60, "rh_bad": 92,
+                                          "spread_good_c": 9, "spread_bad_c": 1.5, "rh_share": 0.5}
 
 
 def _flat(d, p=""):

@@ -40,6 +40,8 @@ def load_regions(config_dir: Path = CONFIG_DIR) -> list[dict]:
 
 def load_scoring(config_dir: Path = CONFIG_DIR) -> dict:
     cfg = _yaml("scoring.yaml", config_dir)
+    if set(cfg["modes"]) != {"climbing"}:
+        raise ValidationError("scoring modes must contain only 'climbing'")
     for mode, m in cfg["modes"].items():
         if set(m["weights"]) != set(WEIGHT_KEYS):
             raise ValidationError(f"mode {mode}: weights must be exactly {WEIGHT_KEYS}")

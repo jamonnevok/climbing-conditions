@@ -49,15 +49,17 @@ def test_missing_hours_stay_missing():
 def test_process_region_output_shape():
     fc, obs = inputs()
     out = process_region(REGION, fc, obs, CFG, NOW)
-    assert set(out["days"]) == {"comfort", "performance"}
-    assert len(out["days"]["comfort"]) == 5
+    assert set(out["days"]) == {"climbing"}
+    assert len(out["days"]["climbing"]) == 5
+    assert out["meta"]["schema"] == 2
+    assert len(out["hourly"]["climbing"]) == len(out["hourly"]["t"])
     h = out["hourly"]
-    assert len(h["t"]) == len(h["score"]["comfort"]) == len(h["wet_mm"])
+    assert len(h["t"]) == len(h["score"]["climbing"]) == len(h["wet_mm"])
     assert out["meta"]["model_run_utc"] == fc.run
     assert out["meta"]["observation_last_utc"]
     assert out["meta"]["sources"]["temp_c"]["observed"] == "irm_aws label"
-    assert all(s is None or 0 <= s <= 10 for s in h["score"]["comfort"])
-    assert out["now"]["comfort"]["score"] is not None
+    assert all(s is None or 0 <= s <= 10 for s in h["score"]["climbing"])
+    assert out["now"]["climbing"]["score"] is not None
     assert max(h["wet_mm"][:70]) > 0  # rain was registered
     assert len(h["wind_dir_deg"]) == len(h["gust_ms"]) == len(h["t"])
 
@@ -76,7 +78,54 @@ def test_be_namur_legacy_output_regression():
         "hourly": {k: h[k] for k in ("t", "kind", "fill", *old_vars, "wet_mm", "score", "drivers")},
     }
     signature = hashlib.sha256(json.dumps(legacy, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
-    assert signature == "72f0e9040817a49d734ac35cbb05b0046bdc91b254089efdb9bb9e5ad4c93c98"
+    assert signature == "962d642813cffab71098d4da93e70e4ecb4753b27a8c6f8c64c0f66bac68753f"
+
+
+def test_namur_calibration_days_keep_sunny_score_and_gradual_rain_recovery():
+    import csv
+
+    from pipeline.daily import climbing_bounds, is_climbing_hour
+    from pipeline.scoring import score_rows
+    from pipeline.timeutil import parse
+    from pipeline.wetness import simulate
+    from zoneinfo import ZoneInfo
+
+    scoring = CFG["scoring"]
+    region = REGION
+    tz = ZoneInfo(region["timezone"])
+
+    def forecast(run):
+        with open("history/forecast/be-namur/2026-11.csv", newline="", encoding="utf-8") as handle:
+            data = [item for item in csv.DictReader(handle) if item["run"] == run]
+        rows = []
+        for item in data:
+            row = {"t": item["t"], "kind": "fc", "mistral": False}
+            for name in ("temp_c", "dewpoint_c", "rh", "precip_mm", "wind_ms", "sw_wm2"):
+                value = item.get(name)
+                row[name] = float(value) if value else None
+            rows.append(row)
+        simulate(rows, scoring["wetness"])
+        score_rows(rows, "climbing", scoring, region["lat"], region["lon"])
+        return rows
+
+    sunny = forecast("2026-11-19T06:00Z")
+    sunny_hours = [row for row in sunny if parse(row["t"]).astimezone(tz).date().isoformat() == "2026-11-21"
+                   and is_climbing_hour(row["t"], *climbing_bounds(
+                       parse(row["t"]).astimezone(tz).date(), region, tz, scoring["daily"]["hours_local"])[2:], tz)]
+    assert max(row["score"]["climbing"] for row in sunny_hours) >= 8.5
+
+    rainy = forecast("2026-11-22T06:00Z")
+    rainy_hours = [row for row in rainy if parse(row["t"]).astimezone(tz).date().isoformat() == "2026-11-25"
+                   and is_climbing_hour(row["t"], *climbing_bounds(
+                       parse(row["t"]).astimezone(tz).date(), region, tz, scoring["daily"]["hours_local"])[2:], tz)]
+    active = [row["score"]["climbing"] for row in rainy_hours
+              if row["precip_mm"] >= scoring["rain"]["active_mm_h"]]
+    assert active and all(score == scoring["caps"]["active_rain"] for score in active)
+    last_active = max(i for i, row in enumerate(rainy_hours)
+                      if row["precip_mm"] >= scoring["rain"]["active_mm_h"])
+    recovery = [row["score"]["climbing"] for row in rainy_hours[last_active + 1:last_active + 4]]
+    assert len(recovery) == 3
+    assert recovery[0] < recovery[1] < recovery[2] < 8
 
 
 class FakeFc(ForecastProvider):
@@ -117,7 +166,7 @@ class BrokenObs(ObservationProvider):
 class FakeFranceObs(ObservationProvider):
     name = "meteofrance_obs"
 
-    def fetch(self, region, start, end):
+    def fetch(self, region, start, end, **kwargs):
         obs = deepcopy(inputs()[1])
         obs.provider = self.name
         obs.label = "Météo-France fixture"
@@ -128,7 +177,7 @@ class FakeFranceObs(ObservationProvider):
 class BrokenFranceArchive(ObservationProvider):
     name = "meteofrance_archive"
 
-    def fetch(self, region, start, end):
+    def fetch(self, region, start, end, **kwargs):
         raise ObservationDownloadError("archive fixture unavailable")
 
 
@@ -155,6 +204,7 @@ def run(*cmd):
 def test_full_update_then_reuse_same_run(sandbox):
     FakeFc.calls = 0
     assert run("update") == 0
+    assert FakeFc.calls == 1
     d = json.loads((sandbox / "dist/data/be-namur/latest.json").read_text())
     assert d["meta"]["forecast_provider"] == "ecmwf" and not d["meta"]["forecast_reused"]
     assert (sandbox / "dist/index.html").exists() and (sandbox / "dist/site-config.json").exists()
@@ -164,7 +214,7 @@ def test_full_update_then_reuse_same_run(sandbox):
     n_fc = sum(1 for _ in open(fc_files[0]))
     # second run: same model run -> no new download, no new forecast history
     assert run("update") == 0
-    assert FakeFc.calls == 2
+    assert FakeFc.calls == 1
     d2 = json.loads((sandbox / "dist/data/be-namur/latest.json").read_text())
     assert d2["meta"]["forecast_reused"] is True
     for region_id in ("fr-calanques", "fr-sainte-victoire"):
@@ -199,6 +249,44 @@ def test_observation_outage_is_labelled_not_invented(sandbox, monkeypatch):
     assert any("no observations" in w for w in d["meta"]["warnings"])
 
 
+def test_france_past_fallback_fills_missing_cloud_and_shortwave(tmp_path, monkeypatch):
+    start = floor_hour(NOW) - timedelta(hours=72)
+    mf_obs = series("observation", start, 72, provider="meteofrance_obs")
+    for row in mf_obs.hours.values():
+        row["cloud_pct"] = None
+        row["sw_wm2"] = None
+    past_obs = series("observation", start, 72, provider="openmeteo_past", cloud=20, sw=250)
+    calls = []
+
+    class FranceObs:
+        def __init__(self, _cfg):
+            pass
+
+        def fetch(self, region, start, end, needed=None):
+            return mf_obs
+
+    class PastObs:
+        def __init__(self, _cfg):
+            pass
+
+        def fetch(self, region, start, end):
+            calls.append((region["id"], start, end))
+            return past_obs
+
+    monkeypatch.setattr(cli, "WORK", tmp_path / "work")
+    monkeypatch.setattr(cli, "HISTORY", tmp_path / "history")
+    monkeypatch.setattr(cli, "utcnow", lambda: NOW)
+    monkeypatch.setitem(cli.OBSERVATION, "meteofrance_obs", FranceObs)
+    monkeypatch.setitem(cli.OBSERVATION, "openmeteo_past", PastObs)
+    fr_region = next(region for region in CFG["regions"] if region["country"] == "FR")
+
+    result = cli._fetch_obs(fr_region, {"pipeline": CFG["pipeline"]}, {}, 72,
+                            ["meteofrance_obs", "openmeteo_past"])
+
+    assert calls == [(fr_region["id"], start, floor_hour(NOW))]
+    assert all(row["sw_wm2"] == 250 for row in result.hours.values())
+
+
 def test_rescore_from_previous_keeps_data_time(sandbox):
     assert run("update") == 0
     before = json.loads((sandbox / "dist/data/be-namur/latest.json").read_text())
@@ -227,6 +315,6 @@ def test_validate_catches_bad_scores(sandbox):
     assert run("update") == 0
     p = sandbox / "dist/data/be-namur/latest.json"
     d = json.loads(p.read_text())
-    d["hourly"]["score"]["comfort"][0] = 42
+    d["hourly"]["score"]["climbing"][0] = 42
     p.write_text(json.dumps(d))
     assert run("validate") == 40

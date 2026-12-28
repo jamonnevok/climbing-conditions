@@ -1,14 +1,10 @@
 # Scoring parameters. All units metric. Edit freely, then re-deploy (the code
 # deploy re-scores the last inputs, no new download needed).
 modes:
-  comfort:
-    temp_ideal_c: [8, 18]
-    weights: {temperature: 30, moisture: 15, wetness: 25, rain: 10, wind: 10, sun: 10}
-    moisture: {rh_good: 65, rh_bad: 95, spread_good_c: 8, spread_bad_c: 1, rh_share: 0.5}
-  performance:
-    temp_ideal_c: [2, 12]
-    weights: {temperature: 25, moisture: 25, wetness: 30, rain: 10, wind: 5, sun: 5}
-    moisture: {rh_good: 55, rh_bad: 90, spread_good_c: 10, spread_bad_c: 2, rh_share: 0.5}
+  climbing:
+    temp_ideal_c: [5, 15]
+    weights: {temperature: 27.5, moisture: 20, wetness: 27.5, rain: 10, wind: 7.5, sun: 7.5}
+    moisture: {rh_good: 60, rh_bad: 92, spread_good_c: 9, spread_bad_c: 1.5, rh_share: 0.5}
 
 temperature:
   falloff_c: 10               # score reaches 0 this far outside the ideal band
@@ -47,7 +43,7 @@ caps:
   very_wet: 5
 
 daily:
-  hours_local: [8, 20]        # climbing day, local time [start, end)
+  hours_local: [8, 20]        # earliest/latest local climbing time, before sunrise/sunset clipping
   window_lengths: [2, 3, 4]
   window_tolerance: 0.3       # accept a longer window if its mean is within this of the best 2 h
 
