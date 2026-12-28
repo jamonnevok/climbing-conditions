@@ -33,7 +33,7 @@ regions:
       observation: [meteofrance_obs, meteofrance_archive, openmeteo_past]
     forecast:
       ecmwf:
-        resolution: "0p1"
+        resolution: "0p25"
       land_aware_interpolation: true
     wind_regimes:
       mistral: {sector_deg: [290, 30], min_ms: 8, use_gusts: true}
@@ -52,7 +52,7 @@ regions:
       observation: [meteofrance_obs, meteofrance_archive, openmeteo_past]
     forecast:
       ecmwf:
-        resolution: "0p1"
+        resolution: "0p25"
       target_altitude_m: 931
       temperature_lapse_c_per_km: 6.5
       dewpoint_lapse_c_per_km: 2.0

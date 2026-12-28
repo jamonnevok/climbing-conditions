@@ -23,10 +23,11 @@ def mk_rows(n=6, **kw):
 
 
 def test_temperature_band_and_falloff():
-    assert c_temperature(10, 8, 18, 10) == 1
-    assert c_temperature(3, 8, 18, 10) == pytest.approx(0.5)
-    assert c_temperature(-5, 8, 18, 10) == 0
-    assert c_temperature(28, 8, 18, 10) == 0
+    assert c_temperature(10, 5, 15, 10) == 1
+    assert c_temperature(0, 5, 15, 10) == pytest.approx(0.5)
+    assert c_temperature(-5, 5, 15, 10) == 0
+    assert c_temperature(20, 5, 15, 10) == pytest.approx(0.5)
+    assert c_temperature(25, 5, 15, 10) == 0
 
 
 def test_lin_both_directions():
@@ -35,9 +36,9 @@ def test_lin_both_directions():
 
 
 def test_moisture_limits():
-    m = CFG["modes"]["comfort"]["moisture"]
-    assert c_moisture(40, 12, m) == 1
-    assert c_moisture(99, 0.2, m) == 0
+    m = CFG["modes"]["climbing"]["moisture"]
+    assert c_moisture(60, 9, m) == 1
+    assert c_moisture(92, 1.5, m) == 0
 
 
 def test_wetness_and_rain_components():
@@ -75,67 +76,68 @@ def test_mistral_driver_and_hourly_flag():
     rows = mk_rows(temp=12, td=0, wind=12, wet=0)
     rows[0]["wind_dir_deg"] = 300
     classify_mistral(rows, wind_regimes)
-    score_rows(rows, "comfort", CFG, 43.21, 5.45, wind_regimes)
+    score_rows(rows, "climbing", CFG, 43.21, 5.45, wind_regimes)
     assert rows[0]["mistral"] is True
-    assert "mistral" in rows[0]["drivers"]["comfort"]
+    assert "mistral" in rows[0]["drivers"]["climbing"]
 
 
 def test_perfect_conditions_score_high_and_bounded():
     rows = mk_rows(temp=12, td=0, wind=4, sw=300)
-    score_rows(rows, "comfort", CFG, 50.47, 4.87)
-    s = rows[0]["score"]["comfort"]
+    score_rows(rows, "climbing", CFG, 50.47, 4.87)
+    s = rows[0]["score"]["climbing"]
     assert 8.5 <= s <= 10
 
 
 def test_active_rain_caps_at_2():
     rows = mk_rows(temp=12, td=0, wind=4, precip=0.5)
-    score_rows(rows, "comfort", CFG, 50.47, 4.87)
-    assert rows[0]["score"]["comfort"] <= CFG["caps"]["active_rain"]
-    assert "cap_active_rain" in rows[0]["drivers"]["comfort"]
+    score_rows(rows, "climbing", CFG, 50.47, 4.87)
+    assert rows[0]["score"]["climbing"] <= CFG["caps"]["active_rain"]
+    assert "cap_active_rain" in rows[0]["drivers"]["climbing"]
 
 
 def test_very_wet_caps_at_5():
     rows = mk_rows(temp=12, td=0, wind=4, wet=1.5)
-    score_rows(rows, "comfort", CFG, 50.47, 4.87)
-    assert rows[0]["score"]["comfort"] <= CFG["caps"]["very_wet"]
-    assert "cap_very_wet" in rows[0]["drivers"]["comfort"]
+    score_rows(rows, "climbing", CFG, 50.47, 4.87)
+    assert rows[0]["score"]["climbing"] <= CFG["caps"]["very_wet"]
+    assert "cap_very_wet" in rows[0]["drivers"]["climbing"]
 
 
 def test_missing_input_gives_no_score():
     rows = mk_rows()
     rows[0]["temp_c"] = None
-    score_rows(rows, "comfort", CFG, 50.47, 4.87)
-    assert rows[0]["score"]["comfort"] is None
-    assert rows[0]["drivers"]["comfort"] == ["missing"]
+    score_rows(rows, "climbing", CFG, 50.47, 4.87)
+    assert rows[0]["score"]["climbing"] is None
+    assert rows[0]["drivers"]["climbing"] == ["missing"]
 
 
 def test_missing_lookahead_rain_gives_no_score():
     rows = mk_rows()
     rows[1]["precip_mm"] = None
-    score_rows(rows, "comfort", CFG, 50.47, 4.87)
-    assert rows[0]["score"]["comfort"] is None
+    score_rows(rows, "climbing", CFG, 50.47, 4.87)
+    assert rows[0]["score"]["climbing"] is None
 
 
 def test_drivers_name_humidity_and_wet_rock():
     rows = mk_rows(temp=10, td=9.5, wind=1, wet=0.8)
-    score_rows(rows, "performance", CFG, 50.47, 4.87)
-    d = rows[0]["drivers"]["performance"]
+    score_rows(rows, "climbing", CFG, 50.47, 4.87)
+    d = rows[0]["drivers"]["climbing"]
     assert "moisture" in d and "wetness" in d
 
 
-def test_modes_differ_in_heat():
-    rows = mk_rows(temp=20, td=5, wind=4)
-    score_rows(rows, "comfort", CFG, 50.47, 4.87)
-    score_rows(rows, "performance", CFG, 50.47, 4.87)
-    assert rows[0]["score"]["comfort"] > rows[0]["score"]["performance"]
+def test_climbing_score_has_one_stable_mode_key():
+    rows = mk_rows(temp=10, td=1, rh=60, wind=4, sw=300)
+    score_rows(rows, "climbing", CFG, 50.47, 4.87)
+    assert set(rows[0]["score"]) == {"climbing"}
+    assert set(rows[0]["comp"]) == {"climbing"}
+    assert set(rows[0]["drivers"]) == {"climbing"}
 
 
 def test_scores_always_within_0_10():
     import itertools
     for temp, td, p, w, wet in itertools.product([-15, 5, 35], [-20, 4], [0, 5], [0, 25], [0, 4]):
         rows = mk_rows(temp=temp, td=min(td, temp), precip=p, wind=w, wet=wet)
-        score_rows(rows, "comfort", CFG, 50.47, 4.87)
-        assert 0 <= rows[0]["score"]["comfort"] <= 10
+        score_rows(rows, "climbing", CFG, 50.47, 4.87)
+        assert 0 <= rows[0]["score"]["climbing"] <= 10
 
 
 def test_active_rain_cliff_and_gradual_post_rain_recovery():
@@ -167,9 +169,9 @@ def test_active_rain_cliff_and_gradual_post_rain_recovery():
         rows.append(r)
 
     simulate(rows, CFG["wetness"])
-    score_rows(rows, "performance", CFG, 50.47, 4.87)
+    score_rows(rows, "climbing", CFG, 50.47, 4.87)
 
-    scores = [r["score"]["performance"] for r in rows]
+    scores = [r["score"]["climbing"] for r in rows]
 
     # Active rain retains the sharp, realistic cliff.
     assert scores[1] == pytest.approx(CFG["caps"]["active_rain"])

@@ -11,7 +11,7 @@ from .errors import ScoringError
 from .scoring import classify_mistral, score_rows
 from .timeutil import H, floor_hour, iso, parse
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 N_DAYS = 5
 
 
@@ -34,20 +34,20 @@ def build_rows(region, fc, obs, scoring_cfg, now, lookback_h, horizon_h):
     rows = timeline.build(obs, fc, start, end)
     classify_mistral(rows, region.get("wind_regimes"))
     wetness.simulate(rows, scoring_cfg["wetness"], wind_regimes=region.get("wind_regimes"))
-    for mode in scoring_cfg["modes"]:
-        score_rows(rows, mode, scoring_cfg, region["lat"], region["lon"], region.get("wind_regimes"))
+    score_rows(rows, "climbing", scoring_cfg, region["lat"], region["lon"], region.get("wind_regimes"))
     return rows
 
 
-def _day_block(rows, idx, ref_idx, mode, mode_cfg, scfg, tz, all_windows, tips_cfg, now, region):
+def _day_block(rows, idx, ref_idx, expected_hours, mode, mode_cfg, scfg, tz,
+               all_windows, tips_cfg, now, region):
     dcfg = scfg["daily"]
     scores = [rows[i]["score"][mode] for i in idx]
     known = [s for s in scores if s is not None]
-    day_score = _r(_mean(known)) if idx and len(known) >= len(idx) / 2 else None
+    day_score = _r(_mean(known)) if expected_hours and len(known) >= expected_hours / 2 else None
     ref_rows = [rows[i] for i in ref_idx]
     window = daily.best_window(ref_rows, mode, dcfg["window_lengths"], dcfg["window_tolerance"])
     drv = Counter(d for r in ref_rows for d in (r["drivers"].get(mode) or []) if d != "missing")
-    block = {"score": day_score, "partial": bool(idx) and len(known) < len(idx),
+    block = {"score": day_score, "partial": bool(expected_hours) and len(known) < expected_hours,
              "best_window": window, "drivers": [d for d, _ in drv.most_common(2)], "tips": [],
              "remaining": bool(ref_idx)}
     if not ref_idx:
@@ -120,21 +120,38 @@ def _process_region(region, fc, obs, cfg, now, extra_meta):
     groups = daily.day_groups(rows, tz, now, N_DAYS)
     now_h = iso(floor_hour(now))
     days = {}
-    for mode, mcfg in scfg["modes"].items():
-        # best window per day (from now for today) for "best upcoming window" tips
-        windows = []
-        for date, idx in groups:
-            ref = [rows[i] for i in idx if daily.is_daytime(rows[i]["t"], tz, hours) and rows[i]["t"] >= now_h]
-            windows.append(daily.best_window(ref, mode, scfg["daily"]["window_lengths"],
-                                             scfg["daily"]["window_tolerance"]))
-        out = []
-        for (date, idx), w in zip(groups, windows):
-            day_idx = [i for i in idx if daily.is_daytime(rows[i]["t"], tz, hours)]
-            ref_idx = [i for i in day_idx if rows[i]["t"] >= now_h]
-            b = _day_block(rows, day_idx, ref_idx, mode, mcfg, scfg, tz, windows, tips_cfg, now, region)
-            b["date"] = date.isoformat()
-            out.append(b)
-        days[mode] = out
+    climbing_by_time = {}
+    day_bounds = {}
+    expected_hours = {}
+    for date, idx in groups:
+        sunrise, sunset, start, end = daily.climbing_bounds(date, region, tz, hours)
+        day_bounds[date] = (sunrise, sunset, start, end)
+        expected_hours[date] = daily.climbing_hour_count(date, start, end, tz)
+        for i in idx:
+            climbing_by_time[rows[i]["t"]] = daily.is_climbing_hour(rows[i]["t"], start, end, tz)
+    mcfg = scfg["modes"]["climbing"]
+    mode = "climbing"
+    windows = []
+    for date, idx in groups:
+        ref = [rows[i] for i in idx if climbing_by_time.get(rows[i]["t"]) and rows[i]["t"] >= now_h]
+        windows.append(daily.best_window(ref, mode, scfg["daily"]["window_lengths"],
+                                         scfg["daily"]["window_tolerance"]))
+    out = []
+    for (date, idx), window in zip(groups, windows):
+        day_idx = [i for i in idx if climbing_by_time.get(rows[i]["t"])]
+        ref_idx = [i for i in day_idx if rows[i]["t"] >= now_h]
+        block = _day_block(rows, day_idx, ref_idx, expected_hours[date], mode, mcfg, scfg, tz,
+                           windows, tips_cfg, now, region)
+        sunrise, sunset, start, end = day_bounds[date]
+        block.update({
+            "date": date.isoformat(),
+            "sunrise": sunrise.isoformat() if sunrise else None,
+            "sunset": sunset.isoformat() if sunset else None,
+            "climbing_start": start.isoformat(),
+            "climbing_end": end.isoformat(),
+        })
+        out.append(block)
+    days[mode] = out
 
     now_row = next((r for r in rows if r["t"] == now_h), None)
     hourly = {"t": [r["t"] for r in rows], "kind": [r["kind"] for r in rows],
@@ -145,6 +162,7 @@ def _process_region(region, fc, obs, cfg, now, extra_meta):
     hourly["wet_mm"] = [_r(r.get("wet_mm"), 2) for r in rows]
     hourly["score"] = {m: [r["score"][m] for r in rows] for m in scfg["modes"]}
     hourly["drivers"] = {m: [r["drivers"][m] for r in rows] for m in scfg["modes"]}
+    hourly["climbing"] = [climbing_by_time.get(r["t"], False) for r in rows]
 
     obs_rows = [r["t"] for r in rows if r["kind"].startswith("obs")]
     sources = {}

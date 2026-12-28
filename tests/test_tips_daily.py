@@ -1,30 +1,33 @@
-from datetime import timedelta
+from datetime import date, datetime, timedelta, timezone
+from zoneinfo import ZoneInfo
 
 from pipeline import config, tips
-from pipeline.daily import best_window, hours_to_dry
-from pipeline.timeutil import iso
+from pipeline.daily import best_window, climbing_bounds, hours_to_dry, is_climbing_hour, sunrise_sunset
+from pipeline.process import process_region
+from pipeline.timeutil import floor_hour, iso
 from tests.helpers import NOW
+from tests.helpers import series
 
 RULES = config.load_tips()
 
 
 def mk(scores):
     start = NOW.replace(hour=8, minute=0)
-    return [{"t": iso(start + timedelta(hours=i)), "score": {"comfort": s}} for i, s in enumerate(scores)]
+    return [{"t": iso(start + timedelta(hours=i)), "score": {"climbing": s}} for i, s in enumerate(scores)]
 
 
 def test_best_window_prefers_longer_when_close():
-    w = best_window(mk([3, 7, 7.2, 7.1, 7.0, 2]), "comfort", [2, 3, 4], 0.3)
+    w = best_window(mk([3, 7, 7.2, 7.1, 7.0, 2]), "climbing", [2, 3, 4], 0.3)
     assert w["hours"] == 4 and w["score"] == 7.1
 
 
 def test_best_window_short_peak():
-    w = best_window(mk([3, 9, 9, 3, 3, 3]), "comfort", [2, 3, 4], 0.3)
+    w = best_window(mk([3, 9, 9, 3, 3, 3]), "climbing", [2, 3, 4], 0.3)
     assert w["hours"] == 2 and w["score"] == 9
 
 
 def test_best_window_skips_gaps_and_none():
-    assert best_window(mk([None, 5, None, 6]), "comfort", [2, 3, 4], 0.3) is None
+    assert best_window(mk([None, 5, None, 6]), "climbing", [2, 3, 4], 0.3) is None
 
 
 def test_hours_to_dry():
@@ -35,7 +38,7 @@ def test_hours_to_dry():
 
 BASE = dict(day_score=6, t_mean_c=10, t_max_c=14, rh_mean=60, spread_mean_c=6, wind_mean_ms=4, wind_max_ms=6,
             rain_prev48_mm=0, wet_start_mm=0, hours_to_dry=0, sun_fraction=0.1, has_better_window=False,
-            temp_lo=8, temp_hi=18, dry_ok_mm=0.2, wind_regime_present=False,
+            temp_lo=5, temp_hi=15, dry_ok_mm=0.2, wind_regime_present=False,
             mistral_day=False, mistral_hours=0, mistral_wind_max_ms=None)
 
 
@@ -55,6 +58,8 @@ def test_humid_still_rule():
 def test_warm_cold_rules_use_mode_band():
     assert "warm" in keys(t_max_c=22)
     assert "cold" in keys(t_mean_c=3)
+    assert "warm" not in keys(t_max_c=15)
+    assert "cold" not in keys(t_mean_c=5)
 
 
 def test_recent_rain_and_drying_time():
@@ -100,3 +105,60 @@ def test_heat_shade_trigger():
 
 def test_rules_valid_and_translated():
     assert tips.validate(RULES, config.load_i18n()) == []
+
+
+def test_summer_day_is_longer_than_winter():
+    region = config.load_regions()[0]
+    tz = ZoneInfo(region["timezone"])
+    winter = sunrise_sunset(date(2026, 12, 21), region["lat"], region["lon"], tz)
+    summer = sunrise_sunset(date(2026, 6, 21), region["lat"], region["lon"], tz)
+    winter_hours = (winter[1] - winter[0]).total_seconds() / 3600
+    summer_hours = (summer[1] - summer[0]).total_seconds() / 3600
+    assert winter_hours < 9
+    assert summer_hours > 15
+
+
+def test_polar_night_has_no_climbing_hours():
+    tz = ZoneInfo("Europe/Oslo")
+    region = {"lat": 80.0, "lon": 0.0}
+    sunrise, sunset, start, end = climbing_bounds(date(2026, 12, 21), region, tz, [8, 20])
+    assert sunrise is sunset is None
+    assert start == end
+
+
+def test_paris_and_brussels_sunrise_follow_dst_dates():
+    for zone in ("Europe/Paris", "Europe/Brussels"):
+        tz = ZoneInfo(zone)
+        before = sunrise_sunset(date(2026, 3, 28), 50.0, 5.0, tz)[0]
+        after = sunrise_sunset(date(2026, 3, 29), 50.0, 5.0, tz)[0]
+        assert before.utcoffset() == timedelta(hours=1)
+        assert after.utcoffset() == timedelta(hours=2)
+        fall_before = sunrise_sunset(date(2026, 10, 24), 50.0, 5.0, tz)[0]
+        fall_after = sunrise_sunset(date(2026, 10, 25), 50.0, 5.0, tz)[0]
+        assert fall_before.utcoffset() == timedelta(hours=2)
+        assert fall_after.utcoffset() == timedelta(hours=1)
+
+
+def test_climbing_hour_interval_stops_at_sunset():
+    region = config.load_regions()[0]
+    tz = ZoneInfo(region["timezone"])
+    _, sunset, start, end = climbing_bounds(date(2026, 11, 12), region, tz, [8, 20])
+    assert end <= sunset
+    assert not is_climbing_hour(iso(datetime(2026, 11, 12, 17, tzinfo=timezone.utc)), start, end, tz)
+
+
+def test_daily_window_stays_before_sunset_and_night_wetness_simulates():
+    region = config.load_regions()[0]
+    fc = series("forecast", floor_hour(NOW), 72, temp=9, td=8.9, precip=0, sw=0)
+    night = iso(datetime(2026, 11, 13, 1, tzinfo=timezone.utc))
+    fc.hours[night]["precip_mm"] = 1.0
+    cfg = {"regions": config.load_regions(), "scoring": config.load_scoring(),
+           "pipeline": config.load_pipeline(), "tips": config.load_tips()}
+    out = process_region(region, fc, None, cfg, NOW)
+    day = next(item for item in out["days"]["climbing"] if item["date"] == "2026-11-13")
+    assert day["sunset"]
+    if day["best_window"]:
+        assert day["best_window"]["end"] <= day["climbing_end"]
+    night_idx = out["hourly"]["t"].index(night)
+    assert out["hourly"]["climbing"][night_idx] is False
+    assert out["hourly"]["wet_mm"][night_idx] > out["hourly"]["wet_mm"][night_idx - 1]

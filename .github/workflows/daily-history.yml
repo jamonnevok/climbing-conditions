@@ -31,9 +31,20 @@ jobs:
       - name: Install minimal dependencies (no GRIB tools needed)
         run: pip install "requests>=2.31" "PyYAML>=6.0"
 
+      - name: Select archive cache date
+        id: archive-date
+        run: echo "date=$(date -u +%F)" >> "$GITHUB_OUTPUT"
+
+      - name: Cache Météo-France archive for today
+        uses: actions/cache@v4
+        with:
+          path: work/meteofrance-archive
+          key: meteofrance-archive-${{ steps.archive-date.outputs.date }}
+
       - name: Fetch observations and append history
         env:
           METEOFRANCE_API_KEY: ${{ secrets.METEOFRANCE_API_KEY }}
+          CCA_ARCHIVE_CACHE_DIR: work/meteofrance-archive
         run: python -m pipeline daily-history
 
       - name: Commit history (only if something changed)

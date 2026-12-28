@@ -6,7 +6,7 @@ forecast:
     source: "ecmwf"           # ecmwf-opendata source name. "aws"/"google" mirrors exist but are UNVERIFIED in Step 0
     model: "ifs"
     step_hours: 3             # verified: 0-144 h by 3 h for 00/12 UTC runs
-    max_step_hours: 144
+    max_step_hours: 120
     retries: 3
     retry_wait_seconds: 20
   openmeteo:
