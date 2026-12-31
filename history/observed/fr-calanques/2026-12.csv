@@ -151,3 +151,8 @@ t,provider,station,temp_c,dewpoint_c,rh,precip_mm,wind_ms,wind_dir_deg,gust_ms,s
 2026-12-30T19:00Z,meteofrance_obs+openmeteo_past,,11.2,10.6,96.0,0.0,2.6,180.0,5.9,0.0,0.0,,,7.6,
 2026-12-30T20:00Z,meteofrance_obs+openmeteo_past,,10.9,9.8,93.0,0.0,1.5,100.0,4.5,0.0,0.0,,,7.6,
 2026-12-30T21:00Z,meteofrance_obs+openmeteo_past,,10.8,9.9,94.0,0.0,0.5,100.0,2.2,0.0,0.0,,,7.6,
+2026-12-30T22:00Z,meteofrance_obs+openmeteo_past,,11.0,10.2,95.0,0.0,1.1,360.0,3.3,0.0,0.0,,,6.9,
+2026-12-30T23:00Z,meteofrance_obs+openmeteo_past,,11.2,10.7,97.0,4.8,1.7,170.0,3.5,0.0,1.5,,,2,
+2026-12-31T00:00Z,meteofrance_obs+openmeteo_past,,11.1,10.3,95.0,0.0,1.6,290.0,6.5,0.0,1.45,,,2.0,
+2026-12-31T01:00Z,meteofrance_obs+openmeteo_past,,10.7,9.9,95.0,0.0,0.6,290.0,4.4,0.0,1.4,,,2.0,
+2026-12-31T02:00Z,meteofrance_obs+openmeteo_past,,10.4,9.8,96.0,0.0,1.4,320.0,3.5,0.0,1.36,,,2.0,
